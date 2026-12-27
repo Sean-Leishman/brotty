@@ -205,5 +205,8 @@ if __name__ == "__main__":
     test_jj()
     test_an_edit_in_the_chat_has_its_lines()
     test_a_long_chat_shows_its_end_while_the_rest_is_read()
-    test_the_plugin_finds_the_same_review()
+    if (Path.home() / "Projects/tuicr-review.nvim").is_dir():
+        test_the_plugin_finds_the_same_review()
+    else:
+        print("skipped the nvim plugin: it isn't in ~/Projects/tuicr-review.nvim")
     print("ok")
