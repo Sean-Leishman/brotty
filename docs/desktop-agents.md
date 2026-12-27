@@ -6,7 +6,7 @@ This part is experimental, and isn't in the package: it needs podman and brotty'
 
 ## Setting it up
 
-In brotty's folder, with the page built (README, Install):
+In brotty's folder, with the page built ([README](../README.md#try-it)):
 
     podman build -t localhost/brotty-desktop desktop
     desktop/run-container.sh                 # the first agent's desktop, and the proxy all of them share

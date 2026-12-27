@@ -1,4 +1,4 @@
-# brotty for a server with podman or Docker but no uv. README, "In a container", says how to start it.
+# brotty for a server with podman or Docker but no uv. docs/setup.md says how to start it.
 FROM docker.io/library/node:22-slim AS page
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
