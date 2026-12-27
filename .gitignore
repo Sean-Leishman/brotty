@@ -1,0 +1,15 @@
+runs/
+.env
+__pycache__/
+web/node_modules/
+web/dist/
+/dist/
+
+# each developer's own notes
+CLAUDE.local.md
+Notes.md
+LOG.md
+PLAN.md
+DECISIONS.md
+Todo.md
+.vault

@@ -1,0 +1,8 @@
+{
+  "DownloadRestrictions": 2,
+  "DownloadDirectory": "/home/agent/exchange",
+  "PromptForDownloadLocation": false,
+  "PasswordManagerEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "AutofillAddressEnabled": false
+}

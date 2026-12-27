@@ -1,0 +1,50 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__brotty__*",
+      "mcp__browser__*",
+      "Read(~/Projects/**)",
+      "Read(~/brotty-scratch/**)",
+      "Glob",
+      "Grep",
+      "Edit(~/brotty-scratch/**)",
+      "Bash"
+    ],
+    "deny": [
+      "mcp__browser__browser_run_code_unsafe",
+      "Read(~/.ssh/**)", "Read(~/.aws/**)", "Read(~/.gnupg/**)",
+      "Read(~/.claude/.credentials.json)",
+      "Read(~/.config/gh/**)", "Read(~/.config/brotty/**)",
+      "Read(~/Projects/**/.env)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "filesystem": {
+      "allowWrite": [
+        "~/brotty-scratch"
+      ],
+      "denyRead": [
+        "~/.ssh",
+        "~/.aws",
+        "~/.gnupg",
+        "~/.claude/.credentials.json",
+        "~/.config/gh",
+        "~/.config/brotty"
+      ]
+    },
+    "network": {
+      "allowedDomains": [
+        "github.com",
+        "*.github.com",
+        "*.githubusercontent.com",
+        "pypi.org",
+        "files.pythonhosted.org",
+        "crates.io",
+        "*.crates.io",
+        "registry.npmjs.org"
+      ]
+    }
+  }
+}

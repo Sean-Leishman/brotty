@@ -1,0 +1,22 @@
+# brotty agent desktop: a virtual X display the agent drives.
+FROM docker.io/library/debian:trixie-slim
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      xvfb fluxbox xdotool imagemagick xterm chromium nodejs npm socat \
+      fonts-dejavu fonts-noto-color-emoji fonts-noto-cjk ca-certificates dbus-x11 procps \
+    && rm -rf /var/lib/apt/lists/*
+# The browser tool server runs here, not on the host: its run-code tool is RCE-equivalent,
+# so a compromise lands in this container instead of in the user's home.
+RUN PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g @playwright/mcp@0.0.86 && npm cache clean --force
+RUN useradd -m -s /bin/bash agent && mkdir -p /home/agent/exchange && chown agent /home/agent/exchange
+# Chromium refuses dangerous and potentially dangerous downloads (DownloadRestrictions 2), saves
+# into the shared folder, and keeps no passwords or cards.
+COPY policies/brotty.json /etc/chromium/policies/managed/brotty.json
+COPY start.sh /usr/local/bin/start.sh
+RUN chmod +x /usr/local/bin/start.sh
+USER agent
+ENV DISPLAY=:1 WIDTH=1280 HEIGHT=800 LANG=C.UTF-8 \
+    HTTP_PROXY=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128 \
+    http_proxy=http://127.0.0.1:3128 https_proxy=http://127.0.0.1:3128 NO_PROXY=127.0.0.1,localhost
+WORKDIR /home/agent
+CMD ["/usr/local/bin/start.sh"]

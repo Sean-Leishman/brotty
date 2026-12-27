@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- maximum-scale=1 stops Safari zooming in when a text box is tapped (and staying zoomed after
+     the keyboard closes); iOS still allows pinch-to-zoom. -->
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="brotty">
+<title>brotty</title>
+<!-- here, not in the app, so the page never flashes the default colours first -->
+<script>document.documentElement.dataset.scheme = localStorage.getItem("brotty-scheme") ?? "night";</script>
+</head>
+<body>
+<div id="root"></div>
+<script type="module" src="/src/main.tsx"></script>
+</body>
+</html>
