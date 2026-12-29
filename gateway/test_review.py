@@ -121,6 +121,35 @@ def test_a_commit_can_be_picked():
     assert review.read(REPO, one["parent"], one["sha"])["files"][0]["reviewed"] and not review.read(REPO, one["parent"], two["sha"])["files"][1]["reviewed"]
 
 
+def test_approval_follows_only_the_reviewed_commit():
+    (REPO / "demo.mp4").write_bytes(b"demo")
+    git("add", "demo.mp4"); git("commit", "-qm", "clip")
+    base = review.trunk(str(REPO))["base"]
+    d = review.read(REPO, base)
+    assert review.clip(REPO, base, "demo.mp4") == ("video/mp4", b"demo")
+    review.approve(REPO, base, "", d["version"], True)
+    assert review.read(REPO, base)["approved"]
+    (REPO / "demo.mp4").write_bytes(b"edited")
+    assert not review.read(REPO, base)["approved"]
+    git("add", "demo.mp4"); git("commit", "-qm", "new clip")
+    assert not review.read(REPO, base)["approved"]
+    try:
+        review.approve(REPO, base, "", d["version"], True)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("An old approval covered a newer commit")
+    (REPO / "outside.mp4").symlink_to(REPO.parent / "secret.mp4")
+    (REPO.parent / "secret.mp4").write_bytes(b"private")
+    try:
+        review.clip(REPO, base, "outside.mp4")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("A clip escaped its checkout")
+    (REPO / "outside.mp4").unlink()
+
+
 def test_jj():
     """In a jj repository, and in a workspace of it that has no .git: the open change, picked changes, and a review that
     follows its change when that's rewritten."""
@@ -202,6 +231,7 @@ if __name__ == "__main__":
     test_a_review_goes_to_claude_and_back()
     test_a_reviewed_file_comes_back_when_it_changes()
     test_a_commit_can_be_picked()
+    test_approval_follows_only_the_reviewed_commit()
     test_jj()
     test_an_edit_in_the_chat_has_its_lines()
     test_a_long_chat_shows_its_end_while_the_rest_is_read()

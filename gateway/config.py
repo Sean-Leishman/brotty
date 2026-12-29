@@ -1,6 +1,7 @@
 """Where things are on this server, from ~/.config/brotty/config.toml. The file is optional, and so is each line:
 
     projects = "~/Projects"     # each repository in this folder is a project
+    port = 8765                 # the local port brotty listens on
     url = "https://brotty.example.com"  # where you open the page, for the links in alerts; Tailscale's address if left out
     machines = ["me@other-box"] # their Claude Code sessions are shown too; as you'd give them to ssh, which must need no password
     board = "~/notes/Agents.md" # the agent board, a Markdown file; ~/.local/share/brotty/board.md if left out
@@ -22,6 +23,9 @@ if FILE.exists():
 PROJECTS = Path(_said.get("projects", "~/Projects")).expanduser()
 PROJECT_LIST = _said.get("project_list")
 BOARD = Path(_said.get("board", "~/.local/share/brotty/board.md")).expanduser()
+PORT = _said.get("port", 8765)
+if type(PORT) is not int or not 1 <= PORT <= 65535:
+    sys.exit(f"{FILE}: port must be an integer from 1 to 65535.")
 URL = _said.get("url", "").rstrip("/")
 MACHINES = _said.get("machines", [])
 SSO = Path(_said["sso"]).expanduser() if "sso" in _said else None

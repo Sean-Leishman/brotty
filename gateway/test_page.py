@@ -8,7 +8,7 @@ Run, after a build of web/:
 
 The browser runs in a container (podman), since Playwright's WebKit is built for Ubuntu only. The first run fetches it, 2 GB.
 """
-import importlib.metadata, os, re, signal, socket, subprocess, sys, tempfile, threading, time
+import importlib.metadata, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 import playwright
@@ -98,6 +98,19 @@ def stop_the_list(page):
     """The page keeps what it shows. One request has to fail first: the one before it may still have been on its way."""
     with page.expect_event("requestfailed", lambda r: r.url.endswith("/threads")):
         page.route("**/threads", lambda r: r.abort())
+
+
+def test_orange_themes_and_icon(page, s):
+    for mode in "light", "dark":
+        page.emulate_media(color_scheme=mode)
+        page.reload()
+        expect(page.locator("html")).to_have_attribute("data-scheme", "orange-" + mode)
+    icon = page.request.get(page.locator('link[rel="icon"]').evaluate("(icon) => icon.href"))
+    assert icon.ok and icon.headers["content-type"] == "image/png"
+    page.get_by_role("button", name="Settings", exact=True).tap()
+    page.get_by_role("button", name="Orange Light", exact=True).tap()
+    page.reload()
+    expect(page.locator("html")).to_have_attribute("data-scheme", "orange-light")
 
 
 def test_a_folder_is_trusted(page, s, where):
@@ -242,16 +255,283 @@ def test_the_slash_commands_come_and_fit_the_screen(page, s):
     pane.locator("#ttext").fill("")
 
 
+def test_a_failed_review_opens_even_without_a_local_project(page, s):
+    import board
+    in_list(page, s)
+    card = board.add("Imported", "Check delivery")
+    board.move(card["id"], "Review", note="Tests failed")
+    failures = page.locator(".inbox-group").filter(has_text="Failures")
+    failures.locator("summary").tap()
+    expect(failures).to_contain_text("Tests failed")
+    page.locator(".dashboard summary").tap()
+    group = page.locator(".dashboard section").filter(has_text="Imported")
+    expect(group.get_by_role("button", name=re.compile("^Start"))).to_have_count(0)
+    group.locator(".to").tap()
+    expect(page.locator(".pane.project .card")).to_contain_text("Check delivery")
+    in_list(page, s)
+    board.remove(card["id"])
+
+
+def test_remote_codex_behind_node_can_be_answered(page, s):
+    in_list(page, s)
+    shutil.copy("/bin/bash", s.work / "codex")
+    (s.work / "prompt").write_text("""echo '• Working (3h 07m 55s • esc to interrupt)'
+while [ ! -f ask ]; do sleep 0.1; done
+clear
+echo '  Folder access
+  Trust this folder?
+› 1. Trust and continue
+  2. Back to Agent Command Center
+  enter continue · esc back'
+read -r answer && touch accepted
+""")
+    (s.work / "codex.js").write_text("""
+require('child_process').spawnSync('./codex', ['prompt'], {stdio: 'inherit'});
+setTimeout(() => {}, 30000);
+""")
+    pane = s.tmux("new-window", "-dP", "-F", "#{pane_id}", "-c", str(s.work), "node", "codex.js").strip()
+    key = f"default@{s.name}/{pane[1:]}"
+    expect(page.locator(f'#tree .row[data-key="{key}"] .state.working')).to_contain_text("3h 7m")
+    (s.work / "ask").touch()
+    row = page.locator(f'.ask.question[data-key="{key}"]')
+    row.get_by_role("button", name="Trust and continue").tap()
+    until(lambda: s.made("accepted"))
+    # The wrapper still has the old question on its screen, but no Codex to answer.
+    expect(page.locator(f'#tree .row[data-key="{key}"]')).to_have_count(0)
+    s.tmux("kill-pane", "-t", pane)
+
+
+def test_codex_opens_on_its_live_screen(page, s):
+    root = T / "home/.codex/sessions/2026/12/28"
+    root.mkdir(parents=True)
+    sid = "00000000-0000-4000-8000-000000000001"
+    log = root / f"rollout-example-{sid}.jsonl"
+    log.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid, "cwd": str(s.work)}}) + "\n")
+    script = T / "standin.py"
+    script.write_text(r"""
+import json, os, sys, tty
+from datetime import datetime, timedelta, timezone
+tty.setraw(0)
+h = os.get_terminal_size().lines
+with open(sys.argv[1], "a") as log:
+    def event(at, **payload):
+        print(json.dumps({"type": "event_msg", "timestamp": at.isoformat(), "payload": payload}), file=log, flush=True)
+    def note(kind, text):
+        item = {"type": kind, "content": [{"type": "text", "text": text}]}
+        event(datetime.now(timezone.utc), type="item_completed", item=item)
+    def choose(heading, options, footer, selected=0, first=1, arrows=""):
+        while True:
+            rows = [f"{'›' if i == selected else ' '}{f' {i + first}. ' if i + first <= 9 else '     '}{label}"
+                    for i, label in enumerate(options)]
+            hint = {"More reasoning…": "enter select · esc back", "Ultra": "enter apply · s session · esc back"}.get(options[selected], footer)
+            screen = "\r\n".join([heading, arrows, *rows, hint])
+            print(f"\033[2J\033[{h-len(rows)-3};1H{screen}", end="", flush=True)
+            key = sys.stdin.buffer.read(1)
+            if key in (b"\r", b"\n") or (key == b"s" and "s session" in footer):
+                return options[selected]
+            if key == b"\033":
+                arrow = sys.stdin.buffer.read(2)
+                selected = min(selected + 1, len(rows) - 1) if arrow == b"[B" else max(selected - 1, 0)
+    working, model, effort = True, "GPT-6 Luna", "high"
+    event(datetime.now(timezone.utc) - timedelta(minutes=3), type="task_started")
+    note("UserMessage", "Check orders")
+    note("AgentMessage", "Checking orders")
+    while True:
+        text = ""
+        while True:
+            box = text or "\033[2mAsk Codex to do anything\033[0m"
+            status = " (esc to interrupt)" if working else ""
+            prompt = "»" if effort == "ultra" else "›"
+            print(f"\033[2J\033[{h-5};1HChecking orders{status}\r\n──────────────\r\n{prompt} {box}\r\n──────────────\r\n  {model} {effort} · project\r\n  ? for shortcuts\033[{h-3};3H", end="", flush=True)
+            ch = sys.stdin.buffer.read(1).decode()
+            if ch in "\r\n":
+                break
+            text += ch
+        if text == "/model":
+            model = choose("Select Model and Effort", ["GPT-6 Luna (current)", "GPT-5.6 Luna"],
+                           "enter select · esc back", first=9, arrows="↑")
+            level = choose(f"Select Reasoning Level for {model}", ["Low (default)", "High", "More reasoning…"],
+                           "enter default · s session · esc back")
+            if level == "More reasoning…":
+                level = choose("Advanced Reasoning\r\n  ⚠ Consumes usage limits faster", ["Max", "Ultra"],
+                               "enter default · s session · esc back")
+            effort = level.split()[0].lower()
+            continue
+        pickers = {
+            "/permissions": ("Update Model Permissions", ["Ask for approval (current)", "Read Only"]),
+            "/review": ("Select a review preset", ["Review against a base branch", "Review uncommitted changes"]),
+            "/new": ("Where should the new conversation run?", ["Use current Git worktree", "Create new Git worktree"]),
+        }
+        if text in pickers:
+            heading, options = pickers[text]
+            choice = choose(heading, options, "enter select · esc back")
+            note("AgentMessage", "Selected " + choice)
+            continue
+        note("UserMessage", text)
+        note("AgentMessage", "Received " + text)
+        event(datetime.now(timezone.utc), type="task_complete", duration_ms=183000)
+        working = False
+""")
+    (s.work / "orders.py").write_text("price = 19\n")
+    pane = s.tmux("new-window", "-dP", "-F", "#{pane_id}", "-c", str(s.work),
+                  f"exec bash -c 'exec -a codex {sys.executable} {script} {log}'").strip()
+    s.tmux("select-pane", "-t", pane, "-T", "⠸ Check orders")
+    in_list(page, s)
+    row = page.locator('#tree .row').filter(has_text="Check orders")
+    expect(row).to_contain_text("Codex")
+    expect(row).to_contain_text("Working")
+    expect(row).to_contain_text("Sent ")
+    expect(row.locator(".state.working")).to_contain_text("3m ")
+    expect(row).to_contain_text("GPT-6 Luna · high effort")
+    row.locator(".to").tap()
+    expect(page.locator(".tchat")).to_contain_text("Checking orders")
+    expect(page.locator(".msg.you + time")).to_be_visible()
+    expect(page.locator(".tchat .busy")).to_contain_text("3m ")
+    page.locator("#ttext").fill("Check delivery")
+    page.locator("#tsend").tap()
+    expect(page.locator(".tchat")).to_contain_text("Received Check delivery")
+    expect(page.locator(".tchat")).to_contain_text("Worked for 3m 3s")
+    expect(page.locator(".tchat .busy")).to_have_count(0)
+    page.get_by_role("button", name="Diff", exact=True).tap()
+    expect(page.locator("div.diff")).to_contain_text("price = 19")
+    page.get_by_role("button", name="Codex", exact=True).tap()
+    expect(page.locator(".tscreen")).to_contain_text("Checking orders")
+    url = f"{page.url.split('#')[0]}sessions/default/{pane[1:]}/send"
+    assert page.request.post(url, headers={"X-Brotty": "1"}, data={"key": "Enter"}).status == 409
+    assert page.request.post(url, headers={"X-Brotty": "1"}, data={"provider": "codex", "menu": {"text": "Old question"}, "text": "1"}).status == 409
+    page.get_by_role("button", name="Chat", exact=True).tap()
+    page.locator("#ttext").fill("/model")
+    page.locator("#tsend").tap()
+    menu = page.locator(".tmenu")
+    expect(menu).to_contain_text("Select Model and Effort")
+    menu.get_by_role("button", name="GPT-5.6 Luna", exact=True).tap()
+    expect(menu).to_contain_text("Select Reasoning Level for GPT-5.6 Luna")
+    menu.get_by_role("button", name="High", exact=True).tap()
+    expect(menu).to_have_count(0)
+    expect(page.locator(".pane .recap summary")).to_contain_text("GPT-5.6 Luna · high effort")
+    page.locator("#ttext").fill("/model")
+    page.locator("#tsend").tap()
+    menu.get_by_role("button", name="Browse all models").tap()
+    expect(page.locator(".tscreen")).to_contain_text("Select Model and Effort")
+    page.get_by_role("button", name="Down", exact=True).tap()
+    expect(page.locator(".tscreen")).to_contain_text("›     GPT-5.6 Luna")
+    page.get_by_role("button", name="Enter", exact=True).tap()
+    expect(page.locator(".tscreen")).to_contain_text("Select Reasoning Level")
+    page.get_by_role("button", name="Use effort for this session").tap()
+    expect(page.locator(".pane .recap summary")).to_contain_text("GPT-5.6 Luna · low effort")
+    page.get_by_role("button", name="Chat", exact=True).tap()
+    page.locator("#ttext").fill("/model")
+    page.locator("#tsend").tap()
+    menu.get_by_role("button", name="GPT-5.6 Luna", exact=True).tap()
+    menu.get_by_role("button", name="More reasoning…", exact=True).tap()
+    expect(menu).to_contain_text("Advanced Reasoning")
+    menu.get_by_role("button", name="Ultra", exact=True).tap()
+    expect(page.locator(".pane .recap summary")).to_contain_text("GPT-5.6 Luna · ultra effort")
+    for command, choice in (("/permissions", "Read Only"), ("/review", "Review uncommitted changes"),
+                            ("/new", "Create new Git worktree")):
+        page.locator("#ttext").fill(command)
+        page.locator("#tsend").tap()
+        menu.get_by_role("button", name=choice, exact=True).tap()
+        expect(page.locator(".tchat")).to_contain_text("Selected " + choice)
+
+    s.tmux("select-pane", "-t", pane, "-T", "Check orders")
+    in_list(page, s)
+    s.tmux("set-option", "-p", "-t", pane, "@brotty_done", "1")
+    inbox = page.get_by_role("region", name="Inbox")
+    inbox.get_by_text("Finished", exact=False).tap()
+    others = inbox.locator(".finished").filter(has_not_text="Check orders").get_by_role("button", name="Seen", exact=True)
+    for _ in range(others.count()):
+        others.first.tap()
+    inbox.get_by_role("button", name=re.compile("Check orders")).tap()
+    in_list(page, s)
+    expect(inbox.get_by_role("heading", name="Inbox", exact=True)).to_be_visible()
+    expect(inbox.get_by_text("Inbox is clear.")).to_be_visible()
+    expect(inbox.locator("summary")).to_have_count(0)
+    expect(page.locator("#need ~ details")).to_have_count(0)
+    row.locator(".to").tap()
+    if REAL:
+        return
+    tools = T / "bin"
+    for name in ("claude", "codex"):
+        binary = tools / name
+        binary.write_text(f'#!/bin/sh\npwd > {T}/{name}.cwd\nprintf "%s\\n" "$@" > {T}/{name}.args\nsleep 60\n')
+        binary.chmod(0o755)
+    base = page.url.split("#")[0]
+    key = f"sessions/default/{pane[1:]}"
+    headers = {"X-Brotty": "1"}
+    stale = page.request.post(base + key + "/switch", headers=headers, data={"target": "claude", "session": "wrong"})
+    assert stale.status == 409 and not (T / "claude.args").exists()
+    expect(page.locator(".recap.agents")).to_contain_text("Claude exhausted")
+    page.locator(".pane .recap summary").tap()
+    page.once("dialog", lambda d: d.accept())
+    page.get_by_role("button", name="Continue in Claude").tap()
+    until((T / "claude.args").exists)
+    assert (T / "claude.cwd").read_text().strip() == str(s.work)
+    [handoff] = (T / "home/.local/state/brotty/handoffs").glob("*.md")
+    assert "Received Check delivery" in handoff.read_text() and handoff.stat().st_mode & 0o777 == 0o600
+    assert "Checking orders" in s.tmux("capture-pane", "-pt", pane)
+    s.tmux("kill-pane", "-t", pane)
+    in_list(page, s)
+    page.locator(".agents summary").tap()
+    page.get_by_role("button", name="Restore", exact=True).tap()
+    until((T / "codex.args").exists)
+    assert (T / "codex.args").read_text().splitlines() == ["resume", sid]
+    assert (T / "codex.cwd").read_text().strip() == str(s.work)
+
+
+def test_mission_review_and_briefing(page, s):
+    (T / "home/.codex/models_cache.json").write_text(json.dumps({"models": [
+        {"visibility": "list", "slug": "test-light", "priority": 2, "supported_reasoning_levels": [{"effort": "high"}]},
+        {"visibility": "list", "slug": "test-strong", "priority": 1, "supported_reasoning_levels": [{"effort": "high"}]}]}))
+    (T / "bin/codex").write_text(f'#!/bin/sh\necho "$@" > {T}/review.flags\ncat > {T}/review.patch\necho "Check missing tax"\n')
+    (T / "bin/claude").write_text(f'#!/bin/sh\necho "$@" > {T}/mission.args\nsleep 60\n')
+    page.get_by_role("button", name="Threads", exact=True).tap()
+    page.get_by_role("button", name="Briefing", exact=True).tap()
+    expect(page.locator(".workflow")).to_contain_text("Since ")
+    in_list(page, s)
+    page.get_by_role("button", name="Review", exact=True).tap()
+    selector = page.get_by_label("Session to review")
+    expect(selector).to_be_visible()
+    selector.select_option(index=next(i for i, name in enumerate(selector.locator("option").all_text_contents()) if "box ·" not in name))
+    expect(page.locator("div.diff")).to_contain_text("price = 19")
+    page.locator("div.diff summary").tap()
+    page.once("dialog", lambda d: d.accept())
+    page.get_by_role("button", name="Review with test-strong").tap()
+    expect(page.locator("div.diff")).to_contain_text("Check missing tax")
+    assert "--sandbox read-only --model test-strong --effort high" in (T / "review.flags").read_text()
+    assert "price = 19" in (T / "review.patch").read_text()
+    page.get_by_role("button", name="Comment on it all").tap()
+    page.get_by_label("Comment", exact=True).fill("Please check this")
+    page.once("dialog", lambda d: d.dismiss())
+    page.get_by_role("button", name="Chat", exact=True).tap()
+    expect(page.get_by_label("Comment", exact=True)).to_have_value("Please check this")
+    in_list(page, s)
+    page.get_by_role("button", name="Missions", exact=True).tap()
+    page.get_by_label("Goal", exact=True).fill("Check the delivery workflow")
+    page.get_by_role("combobox", name="Orchestrator").select_option("claude")
+    page.get_by_role("combobox", name="Workers").select_option("codex")
+    page.once("dialog", lambda d: d.accept())
+    page.get_by_role("button", name="Start mission").tap()
+    until((T / "mission.args").exists)
+    prompt = (T / "mission.args").read_text()
+    assert "Check the delivery workflow" in prompt and "codex workers" in prompt
+    until(lambda: re.search(r"meta-\w+ Check the delivery workflow", s.tmux("list-panes", "-a", "-F", "#{@meta} #{@brotty_goal}")))
+
+
 def main(stops):
     home, far, tools = T / "home", T / "far", T / "bin"
     for d in home / ".config/brotty", far, tools:
         d.mkdir(parents=True)
     (home / ".config/brotty/config.toml").write_text("" if REAL else 'machines = ["me@box"]\n')
+    (home / ".config/brotty/claude_usage.prom").write_text(
+        'claude_code_rate_limit_used_percent{window="seven_day"} 100\n'
+        'claude_code_rate_limit_resets_at_seconds{window="seven_day"} ' + str(int(time.time()) + 3600))
     address = start_browser(stops)
     # From here on this process is the gateway of someone whose home is `home`. brotty's modules read where things are when
     # they're imported, so none may be before this: one that was gave these tests your board and your other machines.
-    os.environ.update(HOME=str(home), TMUX_TMPDIR=str(home), FAR=str(far), PATH=f"{tools}:{os.environ['PATH']}")
+    os.environ.update(HOME=str(home), CODEX_HOME=str(home / ".codex"), TMUX_TMPDIR=str(home), FAR=str(far), PATH=f"{tools}:{os.environ['PATH']}")
     os.environ.pop("XDG_CONFIG_HOME", None)
+    os.environ["XDG_CACHE_HOME"] = str(home / ".cache")
     assert not {"config", "board", "server"} & set(sys.modules)
     import server
     from test_machines import SSH  # an `ssh` that runs the command in $FAR, on this machine
@@ -262,6 +542,9 @@ def main(stops):
     for where in [(home,)] if REAL else [(home,), (far, "box")]:
         sessions.append(s := Session(*where))
         stops.append(lambda s=s: s.tmux("kill-server"))
+    project = str(sessions[0].work)
+    subprocess.run(["git", "init", "-q", project], check=True)
+    subprocess.run(["git", "-C", project, "-c", "user.email=test@example.org", "-c", "user.name=test", "commit", "-qm", "Initial", "--allow-empty"], check=True)
     server.TAILSCALE = True  # so that this machine's own requests are let in
     server.DESKTOPS = server.VOICE = False
     if REAL:
@@ -290,6 +573,7 @@ def main(stops):
                 raise
             print(f"{time.time() - began:5.1f} s  {s.name:5} {test.__name__[5:].replace('_', ' ')}{', ' + more[0].__name__.replace('_', ' ') if more else ''}", flush=True)
 
+        check(test_orange_themes_and_icon, sessions[0])
         for s, where in zip(sessions, (in_chat, in_list)):
             check(test_a_folder_is_trusted, s, where)
         for s in sessions:
@@ -301,6 +585,12 @@ def main(stops):
                          test_a_message_stuck_in_claudes_box_is_shown_as_not_sent, test_messages_sent_while_claude_works_are_queued_and_then_said, test_a_chat_that_stays_the_same_isnt_sent_again,
                          test_the_slash_commands_come_and_fit_the_screen):
                 check(test, s)
+        if not REAL:
+            check(test_a_failed_review_opens_even_without_a_local_project, sessions[0])
+            check(test_remote_codex_behind_node_can_be_answered, sessions[1])
+        check(test_codex_opens_on_its_live_screen, sessions[0])
+        if not REAL:
+            check(test_mission_review_and_briefing, sessions[0])
         assert not errors, errors
 
 

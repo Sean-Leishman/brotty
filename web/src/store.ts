@@ -1,7 +1,7 @@
 // Everything more than one part of the page needs, and what changes it.
 import { useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
-import { get, post, type Agent, type Card, type Group, type Menu, type Need, type Project, type Thread } from "./api";
+import { get, post, labels, type Missing, type Usage, type Provider, type Agent, type Card, type Group, type Menu, type Need, type Project, type Thread } from "./api";
 
 export const DESKS = "Own desktops";
 export type View = "chat" | "term" | "diff";
@@ -15,7 +15,7 @@ type Entry = { t: Thread; g: Group; boss: Thread | null };
 // A key names what a pane shows: "sock/n" a session, "a:id" an agent, "p:name" a project's notes, "learn" the lesson,
 // "f:session:message" a conversation found by search.
 type State = {
-  groups: Group[]; needs: Need[]; agents: Agent[]; projects: Project[]; index: Map<string, Entry>; cards: Map<string, Card>;
+  offline: string[]; usage: Usage[]; missing: Missing[]; available: Provider[]; groups: Group[]; needs: Need[]; agents: Agent[]; projects: Project[]; index: Map<string, Entry>; cards: Map<string, Card>;
   can: { desktops: boolean; voice: boolean; lessons: boolean };  // what this server has; the rest isn't shown
   keepS: number; full: boolean; find: string;
   opened: string[]; focus: string | null; zoomed: boolean; slide: number;
@@ -30,10 +30,10 @@ type State = {
 const kept = (k: string) => localStorage.getItem("brotty-" + k);
 const list = (k: string): string[] => { try { return JSON.parse(kept(k) || "[]"); } catch { return []; } };
 let state: State = {
-  groups: [], needs: [], agents: [], projects: [], index: new Map(), cards: new Map(), keepS: 86400, full: false, find: "", can: { desktops: false, voice: false, lessons: false },
+  offline: [], usage: [], missing: [], available: [], groups: [], needs: [], agents: [], projects: [], index: new Map(), cards: new Map(), keepS: 86400, full: false, find: "", can: { desktops: false, voice: false, lessons: false },
   opened: [], focus: null, zoomed: false, slide: 0, answered: {}, drafts: {}, pending: [], other: {},
   folded: list("fold"), view: kept("tview") === "term" ? "term" : "chat", mode: kept("mode") === "text" ? "text" : "voice",
-  csize: Number(kept("csize")) || 0.9, tsize: Number(kept("tsize")) || 0.6, wrap: kept("twrap") === "1", keys: kept("keys") === "1", scheme: kept("scheme") ?? "night",
+  csize: Number(kept("csize")) || 0.9, tsize: Number(kept("tsize")) || 0.6, wrap: kept("twrap") === "1", keys: kept("keys") === "1", scheme: document.documentElement.dataset.scheme!,
   sheet: null, toast: "", prefix: false, picking: false, lost: false, checks: [], approvals: [],
 };
 const subs = new Set<() => void>();
@@ -60,7 +60,7 @@ export function toast(text: string) { set({ toast: text }); clearTimeout(toastTi
 // ---------- threads: project → orchestrator → lanes ----------
 // /threads nests every session and board card; agents on their own desktops are added as one more group.
 export async function load() {
-  let d: { groups: Group[]; needs: (Omit<Need, "key"> & { sock?: string; n?: string })[] }, a: { agents: Agent[]; keep_s: number; running: number; max: number; can: State["can"] };
+  let d: { offline: string[]; missing: Missing[]; usage: Usage[]; available: Provider[]; groups: Group[]; needs: (Omit<Need, "key"> & { sock?: string; n?: string })[] }, a: { agents: Agent[]; keep_s: number; running: number; max: number; can: State["can"] };
   try { [d, a] = await Promise.all([get<typeof d>("/threads"), get<typeof a>("/agents")]); } catch { return; }
   const groups: Group[] = [...d.groups, ...(a.can.desktops ? [{ name: DESKS, cards: [], threads: a.agents.map((x) => ({ key: "a:" + x.id, title: x.name, agent: x, kids: [], cards: [],
     state: ({ running: "working", waiting: "needs you" } as Record<string, string>)[x.state] ?? x.state })) }] : [])];
@@ -76,7 +76,7 @@ export async function load() {
   }
   const needs: Need[] = [...a.agents.filter((x) => x.state === "waiting").map((x) => ({ kind: "question" as const, group: DESKS, key: "a:" + x.id })),
     ...d.needs.map((x) => ({ ...x, key: !x.n ? null : index.has(`${x.sock}/${x.n}`) ? `${x.sock}/${x.n}` : "learn" }))];
-  set({ groups, index, cards, needs, agents: a.agents, keepS: a.keep_s, full: a.running >= a.max, can: a.can });
+  set({ offline: d.offline ?? [], usage: d.usage, missing: d.missing, available: d.available, groups, index, cards, needs, agents: a.agents, keepS: a.keep_s, full: a.running >= a.max, can: a.can });
   look();
 }
 async function loadProjects() { try { set({ projects: await get<Project[]>("/projects") }); } catch { /* the next minute's try */ } }
@@ -111,7 +111,8 @@ const sending: Record<string, ReturnType<typeof post>> = {};  // one at a time t
 /** Where a file for a session goes, and its commands come from: the machine it runs on, which its key names if it's another one. */
 export const at = (key: string) => { const m = key.match(/@([^/]+)/); return m ? "/on/" + m[1] : ""; };
 export async function send(key: string, body: object) {
-  const r = await (sending[key] = (sending[key] ?? Promise.resolve()).then(() => post(`/sessions/${key}/send`, body)));
+  const t = state.index.get(key)?.t;
+  const r = await (sending[key] = (sending[key] ?? Promise.resolve()).then(() => post(`/sessions/${key}/send`, { ...body, provider: t?.provider, session: t?.session })));
   if (r.error) toast(r.error);
   return r;
 }
@@ -137,10 +138,33 @@ export async function cardAct(act: "start" | "open" | "done" | "remove", id: str
   await load();
   if (act === "open") open(`${r.sock}/${r.n}`);
 }
-export async function startClaude(name: string) {
-  const r = await post<{ sock: string; n: string }>("/projects/claude", { name });
+export async function startAgent(name: string, provider: Provider) {
+  const r = await post<{ sock: string; n: string }>(`/projects/${provider}`, { name });
   if (r.error) return toast(r.error);
   set({ sheet: null }); await load(); open(`${r.sock}/${r.n}`);
+}
+
+export async function switchAgent(threads: Thread[], target: Provider) {
+  if (!confirm(`Share the conversation history and edited file names of ${threads.length === 1 ? threads[0].title : threads.length + " sessions"} with ${labels[target]}? Each opens in a new window in the same folder. Original sessions stay open.`)) return;
+  await launch(threads.map((t) => ({ url: `/sessions/${t.key}/switch`, machine: t.machine, body: { session: t.session, target } })));
+}
+
+export async function restore(list: Missing[]) {
+  if (list.length > 1 && !confirm(`Resume all ${list.length} conversations in their original folders?`)) return;
+  await launch(list.map((p) => ({ url: `${p.machine ? "/on/" + p.machine : ""}/search/${p.session}/resume`, machine: p.machine })));
+}
+
+async function launch(tasks: { url: string; machine?: string; body?: object }[]) {
+  const errors: string[] = [], keys: string[] = [];
+  for (const t of tasks) {
+    const r = await post<{ sock: string; n: string }>(t.url, t.body);
+    if (r.error) errors.push(r.error);
+    else keys.push(`${r.sock}${t.machine ? "@" + t.machine : ""}/${r.n}`);
+  }
+  await load();
+  if (tasks.length === 1 && keys.length) open(keys[0]);
+  if (errors.length) toast(`${errors.length} failed. ${errors[0]}`);
+  else if (tasks.length > 1) toast(`Opened ${keys.length} windows.`);
 }
 
 // ---------- panes ----------
@@ -251,7 +275,7 @@ function listen() {
   };
 }
 
-const known = (k: string) => k.startsWith("f:") || state.index.has(k) || state.projects.some((p) => "p:" + p.name === k);
+const known = (k: string) => ["missions", "review", "briefing"].includes(k) || k.startsWith("f:") || state.index.has(k) || [...state.groups, ...state.projects].some((p) => "p:" + p.name === k);
 const fromHash = () => { try { return decodeURI(location.hash.match(/^#s=(.+)$/)?.[1] ?? ""); } catch { return ""; } };  // also a Telegram alert's link
 export async function start() {
   document.addEventListener("keydown", onKey, true);

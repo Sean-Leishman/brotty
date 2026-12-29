@@ -1,14 +1,14 @@
 // Search: the prefixes, what was said that matches, and a conversation opened from there. What the prefixes do: gateway/search.py.
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { get, post, type Found, type Past } from "./api";
+import { get, labels, post, type Found, type Past } from "./api";
 import { ago } from "./format";
-import { Msg } from "./Session";
+import { Msg, timed } from "./Session";
 import { focusPane, load, now, open, set, status, toast, use, wide } from "./store";
 import { Act, Dot, Head } from "./ui";
 
-const PREFIXES = [["you:", "what you said"], ["claude:", "what Claude said"], ["in:", "a project or thread"], ["file:", "threads that edited a file"], ['"', "exact words"], ["-", "without a word"]];
+const PREFIXES = [["you:", "what you said"], ["claude:", "what Claude said"], ["codex:", "what Codex said"], ["opencode:", "what OpenCode said"], ["pi:", "what Pi said"], ["in:", "a project or thread"], ["file:", "threads that edited a file"], ['"', "exact words"], ["-", "without a word"]];
 /** Whether a search has a prefix, so it's about what was said and not a thread's name. */
-export const narrowed = (q: string) => /(^|\s)-|\b(you|claude|in|file):|"/.test(q);
+export const narrowed = (q: string) => /(^|\s)-|\b(you|claude|codex|opencode|pi|in|file):|"/.test(q);
 
 /** Under the empty search box while you're in it. */
 export const Hints = () => <div className="hints">{PREFIXES.map(([p, what]) => <button key={p} onMouseDown={(e) => e.preventDefault() /* the box keeps the focus */}
@@ -44,7 +44,7 @@ function Talk({ t }: { t: Found }) {
   return <div className="talk">
     <button className="to" onClick={() => open(live ? live.key : "f:" + t.sid)}><b>{live && <Dot s={status(live)} />}{t.title}</b><span className="dim">{t.project} · {ago(Date.parse(t.at) / 1000)}</span></button>
     {t.files?.map((f) => <span className="dim" key={f}>{f.split("/").slice(-3).join("/")}</span>)}
-    {t.hits.map((h) => <button className="to hit" key={h.id} onClick={() => open(`f:${t.sid}:${h.id}`)}><span>{h.who === "you" && <i>You: </i>}
+    {t.hits.map((h) => <button className="to hit" key={h.id} onClick={() => open(`f:${t.sid}:${h.id}`)}><span><i>{h.who === "you" ? "You" : labels[h.who]} · </i>
       {h.text.replace(/\*\*|[`|]|^#+ /gm, "").split(/[\x02\x03]/).map((x, i) => (i % 2 ? <mark key={i}>{x}</mark> : x))}</span></button>)}
     {t.more > 0 && <span className="dim">{t.more} more</span>}
   </div>;
@@ -68,13 +68,13 @@ export function PastPane({ k, on }: { k: string; on: boolean }) {
   return <section className={"pane past" + (on ? " on" : "")} data-key={k}>
     <Head k={k} title={t?.title ?? "Conversation"} crumb={t ? `${t.project} · ${ago(Date.parse(t.at) / 1000)}` : undefined}>
       {live ? <button className="go" onClick={() => open(live)}>Go to thread</button> : t && <Act className="go" run={resume}>Resume</Act>}</Head>
-    <div className="tchat" ref={box} style={{ fontSize: size + "rem" }}>{t?.messages.map((m) => <div key={m.id} data-id={m.id} className={String(m.id) === id ? "at" : ""}><Msg role={m.role} text={m.text} /></div>)}</div>
+    <div className="tchat" ref={box} style={{ fontSize: size + "rem" }}>{t && timed(t.messages).map((m) => <div key={m.id} data-id={m.id} className={String(m.id) === id ? "at" : ""}><Msg role={m.role} text={m.text} at={m.at} elapsed={m.elapsed} /></div>)}</div>
   </section>;
 }
 
 /** Colours the words you searched for in a message, without touching its HTML. */
 function mark(at: Element) {
-  const words = now().find.replace(/(^|\s)(-\S+|(in|file):\S*|you:|claude:)/g, " ").match(/[\p{L}\p{N}]+/gu), found = new Highlight();
+  const words = now().find.replace(/(^|\s)(-\S+|(in|file):\S*|you:|claude:|codex:|opencode:|pi:)/g, " ").match(/[\p{L}\p{N}]+/gu), found = new Highlight();
   if (!words) return;
   const text = document.createTreeWalker(at, NodeFilter.SHOW_TEXT);
   for (let n; (n = text.nextNode());) for (const m of n.nodeValue!.matchAll(new RegExp(`(?<![\\p{L}\\p{N}])(${words.join("|")})`, "giu"))) {

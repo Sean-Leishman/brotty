@@ -1,7 +1,7 @@
 // Small pieces used all over the page.
 import { useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject, type TouchEvent } from "react";
-import type { Menu, Thread } from "./api";
-import { ago } from "./format";
+import { labels, type Menu, type Thread } from "./api";
+import { ago, duration } from "./format";
 import { back, leave, set, status, step, use, wide, zoom } from "./store";
 import { record } from "./voice";
 
@@ -43,10 +43,21 @@ const WORDS = { needs: "Asks you", working: "Working", review: "Review", finishe
 /** How a thread is doing, in a word at the end of its row: when it was last active if nothing else is worth saying. */
 export function State({ t }: { t: Thread }) {
   const s = status(t);
-  return <span className={"state " + s}>{s === "idle" && t.active ? ago(t.active) : <>{s === "finished" && <Icon name="check" />}{WORDS[s]}</>}</span>;
+  return <span className={"state " + s}>{s === "idle" && t.active ? ago(t.active) : <>{s === "finished" && <Icon name="check" />}{WORDS[s]}</>}
+    {s === "working" && t.started && <Elapsed since={t.started} />}</span>;
+}
+export function Elapsed({ since }: { since: string }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  const start = Date.parse(since);
+  return Number.isFinite(start) ? <span aria-live="off">{duration(now - start)}</span> : null;
 }
 export const Dot = ({ s }: { s: string }) => <span className={"dot " + s} role="img" aria-label={WORDS[s as keyof typeof WORDS] ?? s} />;
-export const Name = ({ t }: { t: Thread }) => <>{t.role && <span className={t.meta ? "role meta" : "role"}>{t.role} </span>}{t.title}</>;
+export const modelInfo = (t: Thread) => [t.model, t.effort && t.effort + " effort"].filter(Boolean).join(" · ");
+export const Name = ({ t }: { t: Thread }) => <>{t.role && <span className={t.meta ? "role meta" : "role"}>{t.role} </span>}{t.provider && t.provider !== "claude" && <span className="role">{labels[t.provider]} </span>}{t.title}</>;
 
 /** Claude's question with its options as buttons. A checklist's options tick; `Submit` sends them. */
 export function Question({ menu, pick, tick, other, submit }: {
@@ -118,7 +129,7 @@ export function useStick<E extends HTMLElement>(changes: unknown[]) {
 /** Swipe left or right to move round the sessions. With `page` (the terminal), swiping down or up from that
     edge pages Claude Code's own history: it runs full-screen, so tmux keeps none. The edge is judged when the
     finger lands, because on iPhone the box is still bouncing when it lifts. */
-export function useSwipe(page?: (key: "PPage" | "NPage") => void) {
+export function useSwipe(page?: (key: "PPage" | "NPage") => void, move = step) {
   const from = useRef<{ x: number; y: number; left: number; atTop: boolean; atEnd: boolean } | null>(null);
   return {
     onTouchStart(e: TouchEvent<HTMLElement>) {
@@ -134,7 +145,7 @@ export function useSwipe(page?: (key: "PPage" | "NPage") => void) {
       if (page && Math.abs(dy) >= 50 && Math.abs(dy) > 2 * Math.abs(dx) && (dy > 0 ? s.atTop : s.atEnd)) return page(dy > 0 ? "PPage" : "NPage");
       if (wide() || Math.abs(dx) < 70 || Math.abs(dx) < 2 * Math.abs(dy)) return;  // a tap, or a scroll up or down
       if (Math.abs(e.currentTarget.scrollLeft - s.left) > 2) return;  // that was reading, not switching
-      step(dx < 0 ? 1 : -1);
+      move(dx < 0 ? 1 : -1);
     },
   };
 }

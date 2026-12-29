@@ -174,6 +174,12 @@ with tempfile.TemporaryDirectory() as tmp:
             said.write_text(f'{{"pid":1,"tmux":"git-repo lanes:@1.{pane}","status":"{status}"}}')
             shown = agent_lane("show", "bare").stdout.splitlines()[0]
             check(f"without agenmux, a Claude that says it's {status} is {state}: {shown}", shown == f"bare: {state}")
+        for agent in ("pi", "opencode"):
+            script(home / "bin" / agent, f'echo "${{@: -1}}"; exec -a {agent} python3 -c "import time; time.sleep(60)"\n')
+            started = agent_lane("new", "dispatch", agent, "pack orders")
+            time.sleep(0.5)
+            shown = agent_lane("show", "dispatch").stdout
+            check(f"{agent} takes over a lane with the prompt", not started.returncode and "dispatch: idle" in shown and "pack orders" in shown)
     finally:
         tmux("kill-server")
 

@@ -21,8 +21,11 @@ To update it: `git pull`, build the page and `uv tool install --reinstall .` as 
 
 ## Open it from somewhere else
 
-brotty answers on `localhost:8765` and nowhere else, because whoever gets in can run anything on the machine as you. Anything that brings
-that address to your phone or laptop will work. What suits you depends on what you already have; these are examples:
+By default, brotty listens on `localhost:8765`. It binds to loopback because whoever gets in can run anything on the machine as you.
+Anything that brings that address to your phone or laptop will work.
+
+If the port is taken, set `port = 8877` in `~/.config/brotty/config.toml` and restart brotty. Open http://localhost:8877 and use the
+new port as the destination in any tunnel or reverse proxy. The examples below use the default port.
 
 - **An SSH tunnel**, with nothing to set up: `ssh -L 8765:localhost:8765 <your machine>`, then open http://localhost:8765.
 - **A VPN or private network** that can pass a local port on. With Tailscale that is `tailscale serve --bg 8765`.
@@ -47,13 +50,29 @@ send it /start, and run `scripts/telegram-setup.sh`. The switches are under ⋯ 
 
 brotty can show the sessions of other machines too. List them under `machines` in the settings. They need tmux, python3 (3.10 or later)
 and an `ssh` that asks for no password. Nothing is installed there: brotty sends its own code over that connection, and it ends and removes
-itself about a minute after brotty stops asking. Search, and starting or resuming a session, work only on brotty's own machine.
+itself about a minute after brotty stops asking. Search and starting a new project session use brotty's own machine.
+Switching and restoring use the machine where the agent ran. Put the signed-in commands you use (`claude`, `codex`,
+`opencode`, `pi`) on the gateway's PATH there. Each machine keeps the last known session locations in
+`~/.local/state/brotty/sessions.json` and private handoff files in `~/.local/state/brotty/handoffs/`. Delete handoff
+files once the new agent has read them if you don't want to keep a copy.
+
+## Usage reports
+
+If you export plan usage, link the Prometheus text file to `~/.config/brotty/codex_usage.prom` or the equivalent
+for `claude`, `opencode` or `pi`. Each window needs both values. Reset times are Unix seconds.
+
+    codex_rate_limit_used_percent{window="five_hour"} 32
+    codex_rate_limit_resets_at_seconds{window="five_hour"} 1900000000
+
+Use `seven_day` for a weekly window. The other metric prefixes are `claude_code`, `opencode` and `pi`.
+Missing or expired reports show no estimate. brotty doesn't spend a request to check your balance.
 
 ## Settings
 
 `~/.config/brotty/config.toml`. The file is optional, and so is every line:
 
     projects = "~/Projects"             # each repository in this folder is a project
+    port = 8765                        # local listening port
     url = "https://brotty.example.com"  # where you open the page, for the links in alerts
     machines = ["me@other-box"]         # as you'd give them to ssh
     board = "~/notes/Agents.md"         # the agent board; ~/.local/share/brotty/board.md if left out

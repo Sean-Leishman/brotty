@@ -4,24 +4,23 @@ Binds to localhost; reach it through `tailscale serve`, or through any HTTPS pro
 import functools, gzip, hashlib, hmac, html, http.client, importlib.util, json, os, re, secrets, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time, uuid
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 
-import board, config, login, machines, review, search
+import board, providers, config, login, machines, review, search
 
 REPO = Path(__file__).resolve().parent.parent
 RUNS = REPO / "runs"
 # The page, built from web/ by `npm run build`; read on each request, so a build is live at once. The package has its own copy.
 DIST = p if (p := Path(__file__).parent / "page").exists() else REPO / "web/dist"
-PORT = 8765
 MAIN = "brotty"      # the first agent; its container keeps the original name
 MAX_AGENTS = 3       # desktop containers the box can hold comfortably (15 GB RAM)
 DAILY_CAP_USD = 10.0
 APPROVAL_TIMEOUT_S = 300
 # Traffic from the desktop container reaches `tailscale serve` from the box's own address,
 # so commands are only taken from the user's other devices.
-SELF_IP, PAGE_URL = "", config.URL or f"http://localhost:{PORT}"
+SELF_IP, PAGE_URL = "", config.URL or f"http://localhost:{config.PORT}"
 TAILSCALE = shutil.which("tailscale") is not None
 if TAILSCALE:
     SELF_IP = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True).stdout.strip()
@@ -476,8 +475,9 @@ def transcript_messages(cwd, session_id, max_bytes=400_000, tools=False):
     if not p.exists():
         return []
     with p.open("rb") as f:
-        f.seek(max(0, p.stat().st_size - max_bytes))
-        return parse_transcript([l.decode(errors="replace") for l in f.read().splitlines()[1:] if not unseen(l)], tools)
+        if f.seek(max(0, p.stat().st_size - max_bytes)):
+            f.readline()  # only the start of a truncated tail can be a partial record
+        return parse_transcript([l.decode(errors="replace") for l in f if not unseen(l)], tools)
 
 
 def edit_patch(call, result):
@@ -505,6 +505,10 @@ def parse_transcript(lines, tools, before=()):
             d = json.loads(line)
         except ValueError:
             continue
+        if d.get("subtype") == "turn_duration":
+            finish_turn(out or before, "claude", d.get("durationMs"))
+            continue
+        at = d.get("timestamp")
         if d.get("isCompactSummary"):  # Claude Code's own summary when the context filled up, filed as a user message
             if tools:
                 out.append({"role": "tool", "text": "Context compacted: Claude carries on from a summary of the above"})
@@ -532,13 +536,20 @@ def parse_transcript(lines, tools, before=()):
         if not (text := said("\n".join(t.strip() for t in texts if t and t.strip()))):
             continue
         if d.get("type") == "user" and not d.get("isMeta"):
-            out.append({"role": "tool" if tools and text.startswith("[Request interrupted") else "you", "text": text})
+            out.append({"role": "tool" if tools and text.startswith("[Request interrupted") else "you", "text": text, "at": at})
         elif d.get("type") == "assistant":
-            out.append({"role": "claude", "text": text})
+            out.append({"role": "claude", "text": text, "at": at, "model": d["message"].get("model"),
+                        "effort": d.get("perTurnEffort") or d.get("effort")})
     return out
 
 
-chat_cache = {}  # transcript path -> (bytes parsed, messages so far, what waits in Claude's queue)
+def finish_turn(messages, agent, duration):
+    # Completion can arrive a poll after the reply it belongs to.
+    if messages and messages[-1]["role"] == agent and isinstance(duration, (int, float)) and duration >= 0:
+        messages[-1]["duration"] = duration
+
+
+chat_cache = {}  # transcript path -> (bytes parsed, messages, Claude's queue, Codex turn start)
 AT_ONCE = 20_000_000  # more than this is read in the background, while the chat shows its end
 reading = set()  # the transcripts that's happening to
 
@@ -569,10 +580,11 @@ def chat_messages(cwd, session_id):
 
 
 def read_chat(p):
-    done, msgs, queue = chat_cache.get(p, (0, [], []))
+    is_codex = p.is_relative_to(providers.HOME / "sessions")
+    done, msgs, queue, started = chat_cache.get(p, (0, [], [], None))
     size = p.stat().st_size
     if size < done:  # rewritten: start again
-        done, msgs, queue = 0, [], []
+        done, msgs, queue, started = 0, [], [], None
     if size > done:
         new, queue = [], [*queue]
         with p.open("rb", buffering=1 << 20) as f:
@@ -581,7 +593,25 @@ def read_chat(p):
                 if not line.endswith(b"\n"):  # still being written: the next poll's
                     break
                 done += len(line)
-                if b'"type":"queue-operation"' in line:
+                if is_codex:
+                    if any(tag in line for tag in (b'"task_started"', b'"task_complete"', b'"turn_aborted"')):
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if event.get("type") != "event_msg":
+                            continue
+                        payload = event["payload"]
+                        if payload.get("type") == "task_started":
+                            started = event.get("timestamp")
+                        elif payload.get("type") in ("task_complete", "turn_aborted"):
+                            finish_turn(new or msgs, "codex", payload.get("duration_ms"))
+                            started = None
+                    for m in providers.read(line):
+                        if started and m["role"] == "you":
+                            m["started"] = started  # a follow-up may be part of the same turn
+                        new.append(m)
+                elif b'"type":"queue-operation"' in line:
                     op = json.loads(line)
                     if op["operation"] == "enqueue":
                         queue.append(op.get("content") or "")
@@ -589,9 +619,25 @@ def read_chat(p):
                         queue.pop(queue.index(op["content"]) if op.get("content") in queue else 0)
                 elif not unseen(line):
                     new.append(line.decode(errors="replace"))
-        msgs = msgs + parse_transcript(new, True, msgs)
-        chat_cache[p] = (done, msgs, queue)
+        msgs = msgs + (new if is_codex else parse_transcript(new, True, msgs))
+        chat_cache[p] = (done, msgs, queue, started)
     return msgs
+
+
+def agent_pane(sock, n):
+    r = tmux(sock, "display-message", "-p", "-t", f"%{n}", "#{pane_current_command}\t#{pane_pid}\t#{pane_current_path}\t#{cursor_y}\t#{pane_title}")
+    fields = r.stdout.rstrip("\n").split("\t", 4)
+    if len(fields) == 5:
+        agent, pid, cwd, cursor, title = fields
+        agent, pid = providers.agent_process(agent, pid)
+        if agent in providers.AGENTS[1:]:
+            return agent, pid, cwd, int(cursor), title
+
+
+def working(agent, title, screen):
+    if agent == "pi":
+        return re.search(r"^(?:─{1,3} ?| )[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: |─|$)", screen, re.M)
+    return "esc to interrupt" in screen.lower() or re.match(r"[\u2800-\u28ff] ", title)
 
 
 def pane_session(sock, n):
@@ -609,7 +655,10 @@ def pane_session(sock, n):
 
 
 def pane_chat(sock, n):
-    """The chat of the Claude in a pane; None if the pane is gone."""
+    if c := agent_pane(sock, n):
+        agent, pid, cwd, _, title = c
+        screen = tmux(sock, "capture-pane", "-p", "-t", f"%{n}").stdout
+        return providers.conversation(agent, pid, cwd, title, screen, read_chat)[1]
     s = pane_session(sock, n)
     return s and chat_messages(*s)
 
@@ -628,7 +677,8 @@ def edit_shown(sock, n, id):
     if not e:
         return None
     try:
-        path = str(Path(e["file"]).resolve().relative_to(review.checkout(pane_folder(sock, n))))
+        cwd = pane_folder(sock, n)
+        path = str((Path(cwd) / e["file"]).resolve().relative_to(review.checkout(cwd)))
     except (RuntimeError, ValueError, TypeError):
         path = None
     cut = e["added"] + e["removed"] > review.MAX_FILE_LINES
@@ -638,12 +688,22 @@ def edit_shown(sock, n, id):
 def transcript_tail(cwd, session_id):
     """Claude's last words (the "finished" alert quotes them)."""
     p = transcript_path(cwd, session_id)
-    return last_words(cwd, session_id, p.stat().st_size) if p.exists() else None
+    return last_words(cwd, session_id, p.stat().st_size) if p.exists() else {}
 
 
 @functools.lru_cache(maxsize=256)
 def last_words(cwd, session_id, size):  # `size`: read again only once there's more
-    return next((m["text"] for m in reversed(transcript_messages(cwd, session_id)) if m["role"] == "claude"), None)
+    messages = transcript_messages(cwd, session_id)
+    last = next((m for m in reversed(messages) if m["role"] == "claude"), {})
+    # Tool output can push the request or the last actual model out of the short tail.
+    if size > 400_000 and (last.get("model") == "<synthetic>" or not any(m["role"] == "you" for m in messages)):
+        messages = transcript_messages(cwd, session_id, AT_ONCE)
+        last = next((m for m in reversed(messages) if m["role"] == "claude"), {})
+    last["sent"] = next((m.get("at") for m in reversed(messages) if m["role"] == "you"), None)
+    if last.get("model") != "<synthetic>":
+        return last
+    prior = next((m for m in reversed(messages) if m.get("model") and m["model"] != "<synthetic>"), {})
+    return {**last, "model": prior.get("model"), "effort": last.get("effort") or prior.get("effort")}
 
 
 def shown_session(info, path):
@@ -883,7 +943,7 @@ def slash_commands(cwd=""):
 
 
 def claude_panes():
-    """Every tmux pane running Claude Code, with its title, state and what was last said."""
+    """Live coding agents, their conversations and any question waiting on screen."""
     by_pid = {}
     for f in (CLAUDE_HOME / "sessions").glob("*.json"):
         try:
@@ -898,30 +958,58 @@ def claude_panes():
     for sock in tmux_servers():
         out = tmux(sock, "list-panes", "-a", "-F", "\t".join([
             "#{pane_id}", "#{session_name}:#{window_index}", "#{pane_current_command}", "#{pane_current_path}",
-            "#{pane_pid}", "#{pane_title}", "#{window_activity}", "#{@meta}", "#{@by}", "#{@brotty_done}"])).stdout
-        rows = [r for r in (line.split("\t") for line in out.splitlines()) if r[2] == "claude"]
+            "#{pane_pid}", "#{pane_title}", "#{window_activity}", "#{@meta}", "#{@by}", "#{@brotty_done}", "#{@brotty_goal}"])).stdout
+        rows = []
+        for line in out.splitlines():
+            r = line.split("\t")
+            r[2], r[4] = providers.agent_process(r[2], r[4])
+            if r[2] in providers.AGENTS:
+                rows.append(r)
         shown = screens(sock, [r[0] for r in rows])
-        for pane, where, _, path, ppid, title, activity, meta, by, done in rows:
-            info, screen = by_pid.get(child.get(ppid, int(ppid)), {}), shown[pane]
-            cwd, sid = shown_session(info, path)
-            menu = full_menu(screen, lambda: (cwd, sid))  # not just "Do you want to" on the screen, which Claude's own output can say
-            question = None
-            if menu or UNNUMBERED.search(screen):
-                state = "needs you"
-                question = next((l.strip() for l in screen.splitlines() if "Do you want to" in l), None)
-            elif "esc to interrupt" in screen or info.get("status") == "busy":
-                state = "working"
+        for pane, where, command, path, ppid, title, activity, meta, by, done, goal in rows:
+            screen = shown[pane]
+            if command != "claude":
+                info, cwd, menu = {}, path, providers.menu(command, screen)
+                sid, messages = providers.conversation(command, ppid, path, title, screen, read_chat)
+                request = next((m for m in reversed(messages) if m["role"] == "you"), {})
+                sent, started = request.get("at"), request.get("started")
+                last = next((m for m in reversed(messages) if m["role"] == command), {})
+                if title == socket.gethostname() or re.match(r"(?:\S*/)?(?:codex|pi|opencode)(?:\s|$)", title):
+                    title = ""
+                title = title.removeprefix("OC | ").removeprefix("π - ")
+                waiting = menu or "Action Required" in title
+                question = menu["text"] if menu else "Check the terminal." if waiting else None
+                busy = working(command, title, screen)
             else:
-                state = "idle"
-            claude = transcript_tail(cwd, sid)
+                info = by_pid.get(child.get(ppid, int(ppid)), {})
+                cwd, sid = shown_session(info, path)
+                last = transcript_tail(cwd, sid)
+                sent, started = last.get("sent"), None
+                menu = full_menu(screen, lambda: (cwd, sid))
+                waiting = menu or UNNUMBERED.search(screen)
+                question = next((l.strip() for l in screen.splitlines() if "Do you want to" in l), None) if waiting else None
+                busy = "esc to interrupt" in screen or info.get("status") == "busy"
+            state = "needs you" if waiting else "working" if busy else "idle"
+            model, effort = last.get("model"), last.get("effort")
+            if command == "codex":
+                model, effort = providers.codex_settings(sid, screen)
+                # A shared Codex daemon can leave a pane without an identifiable transcript.
+                if state == "working" and not started and (clock := re.search(
+                        r"\((?:(\d{1,5})h )?(?:(\d{1,2})m )?(\d{1,2})s [•·] esc to interrupt\)", screen)):
+                    hours, minutes, seconds = map(int, clock.groups("0"))
+                    elapsed = timedelta(hours=hours, minutes=minutes, seconds=seconds)
+                    started = (datetime.now(timezone.utc) - elapsed).isoformat(timespec="seconds")
+            elif command == "opencode":
+                model, effort = model or request.get("model"), effort or request.get("effort")
             clean_title = re.sub(r"^[^\w(\[]+", "", title).strip()
             panes.append({
-                "sock": sock, "n": pane[1:], "where": where, "path": path,
+                "sock": sock, "n": pane[1:], "where": where, "path": path, "provider": command,
                 "cwd": cwd, "session": sid, "chat": info.get("sessionId"), "meta": meta, "by": by,
                 "title": clean_title if clean_title and "@" not in clean_title else info.get("name", Path(path).name),
                 "state": state, "question": question, "menu": menu,
-                "done": bool(done) and state == "idle", "lesson": sock == LEARN_SOCK and where.startswith(LEARN_SESSION + ":"),
-                "active": int(activity), "claude": claude})
+                "sent": sent, "started": (started or sent) if state == "working" else None, "duration": last.get("duration"),
+                "done": bool(done) and state == "idle", "lesson": command == "claude" and sock == LEARN_SOCK and where.startswith(LEARN_SESSION + ":"),
+                "model": model, "effort": effort, "brotty_goal": goal, "active": int(activity), "claude": last.get("text")})
     # tmux order, the same as the tabs in a session: the default server first, then by
     # session:window, numbers compared as numbers (so window 10 comes after 9).
     def tmux_order(p):
@@ -935,8 +1023,7 @@ LEARN_SOCK, _, LEARN_SESSION = config.LESSONS["tmux"].partition(":") if config.L
 
 
 def learn_pane():
-    return next((p for p in claude_panes() if p["sock"] == LEARN_SOCK
-                 and p["where"].startswith(LEARN_SESSION + ":")), None)
+    return next((p for p in claude_panes() if p["lesson"]), None)
 
 
 def start_lesson(topic):
@@ -993,10 +1080,10 @@ def project(name):
     return st
 
 
-def outside():
+def outside(sock="default"):
     """What to put before a command that may start tmux itself: tmux must not be part of this service, or a restart would end
     every session."""
-    if tmux("default", "list-sessions").returncode and shutil.which("systemd-run"):
+    if tmux(sock, "list-sessions").returncode and shutil.which("systemd-run"):
         return ["systemd-run", "--user", "--scope", "--quiet"]
     return []
 
@@ -1036,7 +1123,12 @@ def every_pane():
 
 def threads():
     """The page's one list: every session and card, as board.tree nests them."""
-    out = board.tree(every_pane(), project_status(), board.cards())
+    panes = every_pane()
+    out = board.tree(panes, project_status(), board.cards())
+    out["available"] = available()
+    out["usage"] = usage()
+    out["offline"] = [m.name for m in machines.known.values() if not m.connected]
+    out["missing"] = recovery(panes) + [p for m in machines.known.values() if m.connected for p in m.missing]
     for g in out["groups"]:
         for t in g["threads"]:
             for x in (t, *t["kids"]):
@@ -1076,34 +1168,182 @@ def board_open(card_id):
         return p["sock"], p["n"]
     if board.starting(c):
         raise RuntimeError("It's still starting. Try again in a moment.")
+    sock = "default"
     if c["chat"]:
         st = project(c["project"])
         n = new_window(st["session"], st["dir"], f"claude --resume {c['chat']}")
     elif (board.LANES / c["lane"]).exists():
-        repo, lane = c["lane"].split("/")  # back in with the other lanes, in the session agent-lane gives them
-        n = new_window(re.sub("[.:]", "_", repo) + " lanes", board.LANES / c["lane"], "claude --continue", lane)
+        ids = [sid for sid, p in remembered().items() if Path(p["path"]).is_relative_to(board.LANES / c["lane"])]
+        if len(ids) != 1:
+            raise RuntimeError("Choose the lane's exact conversation in Closed sessions or Search.")
+        sock, n = resume(ids[0])
     else:
         raise RuntimeError("This card's lane has been removed.")
     board.move(card_id, c["column"], started=int(time.time()))
-    return "default", n
+    return sock, n
 
 
 def project_of(cwd):
     return board.place({"path": cwd, "where": ""}, project_status())[0]
 
 
-def resume(sid):
-    """A conversation found by search, as (socket, pane number): its pane if it's open, else a new window that carries it on."""
-    if p := next((p for p in claude_panes() if p["session"] == sid), None):
-        return p["sock"], p["n"]
-    cwd = Path(search.folder(sid) or "")
+RECOVERY = Path.home() / ".local/state/brotty/sessions.json"
+session_lock = threading.RLock()
+
+
+def remembered():
+    try:
+        return json.loads(RECOVERY.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def recovery(panes, dismiss=None):
+    """Keep the last location of each identified chat even when tmux itself disappears."""
+    with session_lock:
+        saved = remembered()
+        live = {p["session"]: {k: p[k] for k in ("session", "provider", "title", "where", "path", "sock", "meta", "by", "brotty_goal")}
+                for p in panes if p["session"] and not p["lesson"] and "machine" not in p}
+        updated = {**saved, **live}
+        if dismiss and dismiss not in live:
+            updated.pop(dismiss, None)
+        if saved != updated:
+            RECOVERY.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=RECOVERY.parent, mode="w", delete=False) as f:
+                json.dump(updated, f)
+            os.replace(f.name, RECOVERY)
+        return [p for sid, p in updated.items() if sid not in live]
+
+
+def available():
+    return [a for a in providers.AGENTS if shutil.which(a)]
+
+
+def usage():
+    """Read the local status-line and Codex exporters. A window that already reset says nothing about the new one."""
+    rows = []
+    for agent in providers.AGENTS:
+        report = config.FILE.with_name(f"{agent}_usage.prom")
+        try:
+            text, at = report.read_text(), report.stat().st_mtime
+        except OSError:
+            continue
+        windows = {}
+        for metric, span, value in re.findall(r'^(?:claude_code|codex|pi|opencode)_rate_limit_(used_percent|resets_at_seconds)\{window="(five_hour|seven_day)"\} ([\d.]+)$', text, re.M):
+            if re.fullmatch(r"\d+(?:\.\d+)?", value):
+                windows.setdefault(span, {})[metric] = float(value)
+        for span, w in windows.items():
+            if "used_percent" in w and w.get("resets_at_seconds", 0) > time.time():
+                rows.append({"agent": agent, "span": "5h" if span == "five_hour" else "7d", "at": at,
+                             "remaining": max(0, 100 - w["used_percent"]), "reset": w["resets_at_seconds"]})
+    return rows
+
+
+def open_agent(p, args):
+    """Start in a separate window so the original conversation survives a handoff."""
+    sock, session, cwd = p["sock"], p["where"].rsplit(":", 1)[0], Path(p["path"])
     if not cwd.is_absolute() or not cwd.is_dir():
-        raise RuntimeError(f"The folder it ran in is gone: {cwd}")
+        raise RuntimeError(f"The folder is gone: {cwd}")
+    executable = shutil.which(args[0])
+    if not executable:
+        raise RuntimeError(f"{args[0]} is missing from the gateway's PATH.")
+    exists = not tmux(sock, "has-session", "-t", f"={session}").returncode
+    target = ["new-window", "-t", f"={session}:"] if exists else ["new-session", "-s", session]
+    cmd = ["tmux", "-L", sock, "-f", "/dev/null", *target, "-dP", "-F", "#{pane_id}", "-c", str(cwd)]
     if cwd.is_relative_to(board.LANES):
-        session = cwd.relative_to(board.LANES).parts[0] + " lanes"
+        cmd += ["-n", cwd.name]
+    r = subprocess.run([*(outside(sock) if not exists else []), *cmd, "env", executable, *args[1:]], capture_output=True, text=True, timeout=10)
+    pane = r.stdout.strip()
+    if r.returncode or not re.fullmatch(r"%\d+", pane):
+        raise RuntimeError(r.stderr.strip() or "tmux didn't start the new window.")
+    for key in ("meta", "by", "brotty_goal"):
+        if p.get(key):
+            tmux(sock, "set-option", "-pt", pane, "@" + key, p[key])
+    return sock, pane[1:]
+
+
+def mission(st, agent, worker, goal):
+    goal = " ".join(goal.split())
+    if not goal or len(goal) > 500 or any(ord(c) < 32 for c in goal):
+        raise RuntimeError("Give the mission a goal of up to 500 characters.")
+    if agent not in available() or worker not in available():
+        raise RuntimeError("Choose installed agents for this mission.")
+    if not any((Path(st["dir"]) / vcs).exists() for vcs in (".git", ".jj")):
+        raise RuntimeError("Missions need a git or jj checkout for the lanes.")
+    area = secrets.token_hex(4)
+    owner = "meta-" + area
+    cards = shlex.join([sys.executable, str(Path(board.__file__).resolve())])
+    lane = shlex.quote(str(config.BIN / "agent-lane"))
+    prompt = f"""Orchestrate this mission in {st['name']}. Goal: {goal}
+Break the goal into independent tasks. Use up to three {worker} workers at a time, each in its own lane.
+You are already the orchestrator {owner}. For each task choose a unique name starting with {area}-.
+1. Queue a card with {cards} add --by {owner} {shlex.quote(st['name'])} "<name>: <task>" and keep its id.
+2. Run {lane} new <name> {worker} "<brief>". Include scope, verification, and instructions to commit locally only.
+3. Use the returned absolute lane directory with {cards} move <id> Running "<directory>".
+4. Monitor with {lane} wait and {lane} show. Never answer a worker's permissions. Ask me for decisions.
+5. Check each result and tests. Record results or blockers with {cards} note <id> "<summary>".
+Move checked work with {cards} move <id> Review. Leave approval and merging to me.
+Do not push, merge, delete lanes, or start unrelated work. Report progress, failed attempts and next steps."""
+    return open_agent({"where": st["session"] + ":0", "path": st["dir"], "sock": "default",
+                       "meta": owner, "brotty_goal": goal}, [agent, *(["--prompt"] if agent == "opencode" else []), prompt])
+
+
+def resume(sid):
+    """Resume only the requested conversation, or focus its existing pane."""
+    with session_lock:
+        if p := next((p for p in claude_panes() if p["session"] == sid), None):
+            return p["sock"], p["n"]
+        agent = next((a for a in providers.AGENTS if sid.startswith(a + "-")), "claude")
+        raw = sid.removeprefix(agent + "-")
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", raw):
+            raise RuntimeError("Invalid conversation ID.")
+        p = remembered().get(sid)
+        if not p:
+            cwd = Path(search.folder(sid) or "")
+            if not cwd.is_absolute():
+                raise RuntimeError("Cannot find that conversation.")
+            if cwd.is_relative_to(board.LANES):
+                session = cwd.relative_to(board.LANES).parts[0] + " lanes"
+            else:
+                session = next((p["session"] for p in project_status() if p["name"] == project_of(str(cwd))), cwd.name)
+            p = {"path": str(cwd), "sock": "default", "where": re.sub("[.:]", "_", session) + ":0"}
+        args = [agent, {"codex": "resume", "claude": "--resume", "pi": "--session", "opencode": "--session"}[agent], raw]
+        return open_agent(p, args)
+
+
+def handoff(sock, n, sid, agent):
+    p = next((p for p in claude_panes() if p["sock"] == sock and p["n"] == n), None)
+    if not p or not sid or p["session"] != sid:
+        raise RuntimeError("That conversation has changed. Reopen it before switching.")
+    if p["provider"] == "claude":
+        messages = chat_messages(p["cwd"], sid)
     else:
-        session = next((p["session"] for p in project_status() if p["name"] == project_of(str(cwd))), cwd.name)
-    return "default", new_window(re.sub("[.:]", "_", session), cwd, f"claude --resume {sid}")
+        c = agent_pane(sock, n)
+        screen = tmux(sock, "capture-pane", "-p", "-t", f"%{n}").stdout
+        if not c or c[0] != p["provider"] or c[2] != p["path"]:
+            raise RuntimeError("The agent changed. Reopen it before switching.")
+        current, messages = providers.conversation(c[0], c[1], c[2], c[4], screen, read_chat)
+        if current != sid:
+            raise RuntimeError("That conversation changed before switching.")
+    if not any(m["role"] == "you" for m in messages):
+        raise RuntimeError("No conversation to hand off yet.")
+    if agent not in providers.AGENTS or agent == p["provider"] or not shutil.which(agent):
+        raise RuntimeError("That agent isn't available here.")
+    folder = RECOVERY.parent / "handoffs"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.NamedTemporaryFile(dir=folder, mode="w", suffix=".md", delete=False) as f:
+        print(f"Source conversation {sid}\nWorking directory {p['path']}\n", file=f)
+        if p["question"]:
+            print("Unanswered question", p["question"], file=f)
+        files = list(dict.fromkeys(m.get("edit", m)["file"] for m in messages if "edit" in m or "file" in m))
+        if files:
+            print("Files edited", *files, sep="\n", file=f)
+        for m in messages:
+            if m["role"] != "tool":
+                print("\n##", m["role"], "\n", m["text"], file=f)
+    prompt = (f"Read the handoff in {f.name} as historical context. Summarize progress, open questions and next steps. "
+              "The original session may still be running. Wait for my next instruction before changing anything.")
+    return open_agent(p, [agent, *(["--prompt"] if agent == "opencode" else []), prompt])
 
 
 def on_desk(sock):
@@ -1138,6 +1378,7 @@ def watch_sessions():
             panes = []
         here = [p for p in panes if "machine" not in p]  # another machine marks its own as finished
         try:
+            recovery(here)
             board.sync(here)
         except Exception as e:  # a hand-edited board must never stop the alerts
             print("board sync:", e, flush=True)
@@ -1178,6 +1419,88 @@ PHONE_IDLE_S = 20  # no screen fetch for this long = the phone has stopped looki
 def pane_folder(sock, n):
     r = tmux(sock, "display-message", "-p", "-t", f"%{n}", "#{pane_current_path}")
     return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+
+agent_input_lock = threading.Lock()
+
+
+def send_agent(sock, n, req, comments=None):
+    target = f"%{n}"
+    current = agent_pane(sock, n)
+    agent = req.get("provider")
+    if not current or current[0] != agent:
+        raise RuntimeError("That pane is no longer running the same agent.")
+
+    def check():
+        ansi = tmux(sock, "capture-pane", "-p", "-e", "-t", target).stdout
+        c = agent_pane(sock, n)
+        if not c or c[:3] != current[:3]:
+            raise RuntimeError("The agent changed. Nothing submitted.")
+        screen = CODES.sub("", ansi)
+        return providers.menu(agent, screen, ansi), providers.input_box(agent, ansi, c[3], CODES)
+
+    def press(key):
+        if tmux(sock, "send-keys", "-t", target, key).returncode:
+            raise RuntimeError("The agent didn't receive the key.")
+
+    if req.get("session"):
+        screen = tmux(sock, "capture-pane", "-p", "-t", target).stdout
+        if providers.conversation(agent, current[1], current[2], current[4], screen, read_chat)[0] != req["session"]:
+            raise RuntimeError("That conversation changed. Nothing sent.")
+    if "screen" in req and req.get("key") in SESSION_KEYS | {"Left", "Right", "s"}:
+        ansi = tmux(sock, "capture-pane", "-p", "-e", "-t", target).stdout
+        if not ansi.strip() or ansi.rstrip() != req["screen"] or current != agent_pane(sock, n):
+            raise RuntimeError("The screen changed. Check it before pressing a key.")
+        if req["key"] == "s":
+            screen = CODES.sub("", ansi).rstrip()
+            if (agent != "codex" or not screen.endswith(providers.CODEX_REASONING_FOOTERS)
+                    or not providers.codex_menu(screen)):
+                raise RuntimeError("Codex isn't asking for reasoning effort.")
+        return press(req["key"])
+    menu, draft = check()
+    if "menu" in req:
+        for _ in range(12):
+            if (not menu or menu["selected"] == "0" or not isinstance(req["menu"], dict)
+                    or any(menu[k] != req["menu"].get(k) for k in ("text", "options"))
+                    or not any(o["n"] == req.get("text") for o in menu["options"])):
+                raise RuntimeError("That question has gone or changed. Nothing submitted.")
+            if menu["selected"] == req["text"]:
+                return press("Enter")
+            forward = int(menu["selected"]) < int(req["text"])
+            press(("Right" if forward else "Left") if agent == "opencode" else ("Down" if forward else "Up"))
+            time.sleep(0.12)
+            menu, draft = check()
+        raise RuntimeError("Could not select that answer.")
+    if menu or draft is None:
+        raise RuntimeError("Check the terminal. The message box isn't ready.")
+    if req.get("key") in SESSION_KEYS and req["key"] != "Enter":
+        return press(req["key"])
+    if draft:
+        if req.get("draft") == draft:
+            return press("C-u" if req.get("clear") else "Enter")
+        raise RuntimeError("There is already text in the terminal. Send or clear it first.")
+    text = comments() if comments else req.get("text")
+    if not text or "\x1b" in text:
+        raise RuntimeError("No message to send.")
+    text = text.rstrip("\n")
+    buf = "brotty-" + secrets.token_hex(8)
+    if tmux(sock, "load-buffer", "-b", buf, "-", stdin=text).returncode:
+        raise RuntimeError("tmux didn't take the message.")
+    if check() != (None, "") or tmux(sock, "paste-buffer", "-p", "-d", "-b", buf, "-t", target).returncode:
+        tmux(sock, "delete-buffer", "-b", buf)
+        raise RuntimeError("The agent changed before paste. Nothing submitted.")
+    for _ in range(10):
+        time.sleep(0.1)
+        menu, draft = check()
+        if menu or draft is None:
+            break
+        lines = len(text.splitlines())
+        if draft and ("".join(draft.split()) == "".join(text.split())
+                      or (agent == "codex" and draft == f"[Pasted Content {len(text)} chars]")
+                      or (agent == "opencode" and draft == f"[Pasted ~{lines} lines]")
+                      or (agent == "pi" and re.fullmatch(rf"\[paste #\d+ \+{lines} lines\]", draft))):
+            return press("Enter")
+    raise RuntimeError("Couldn't verify the paste. Check the terminal before sending again.")
 
 
 def send_review(sock, n, folder, base):
@@ -1352,7 +1675,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def send(self, code, body=b"", ctype="application/json", cache="no-store"):
         self.send_response(code)
-        if len(body) > 1000 and not ctype.startswith(("image/", "font/")) and "gzip" in self.headers.get("Accept-Encoding", ""):
+        if len(body) > 1000 and not ctype.startswith(("image/", "font/", "video/")) and "gzip" in self.headers.get("Accept-Encoding", ""):
             body = gzip.compress(body, 5)  # a phone's line is the slow part
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", ctype)
@@ -1393,7 +1716,7 @@ class Handler(BaseHTTPRequestHandler):
         """(machine, path there) of a request for another machine's session, or for something it should save or list."""
         if m := re.fullmatch(r"/sessions/([\w-]+)@([\w.-]+)(/.*)", self.path):
             return machines.known.get(m[2]), f"/sessions/{m[1]}{m[3]}"
-        if m := re.fullmatch(r"/on/([\w.-]+)(/(?:upload|commands\?.*))", self.path):
+        if m := re.fullmatch(r"/on/([\w.-]+)(/(?:upload|commands\?.*|search/[\w-]+/(?:resume|dismiss)))", self.path):
             return machines.known.get(m[1]), m[2]
 
     def pass_on(self, machine, path):
@@ -1406,6 +1729,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send(code, body, ctype)
 
     def do_GET(self):
+        if self.path == "/favicon.png" and (icon := DIST / "favicon.png").is_file():
+            return self.send(200, icon.read_bytes(), "image/png")
         if self.shut_out():
             return
         if self.path == "/":
@@ -1451,40 +1776,66 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, json.dumps({**settings(), "own_bot": alert_bot() is not None}).encode())
         elif self.path == "/threads":
             self.send(200, json.dumps(threads()).encode())
+        elif self.path == "/threads/briefing":
+            now = datetime.now()
+            start = now.replace(hour=18, minute=0, second=0, microsecond=0)
+            if now < start:
+                start -= timedelta(days=1)
+            self.send(200, json.dumps({"since": start.timestamp(), "updates": search.briefing(start.timestamp(), project_of)}).encode())
         elif self.path.startswith("/commands"):
-            cwd = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("cwd", [""])[0]
-            self.send(200, json.dumps(slash_commands(cwd)).encode())
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            cwd, agent = query.get("cwd", [""])[0], query.get("agent", ["claude"])[0]
+            commands = {"codex": "status model permissions review resume compact plan new", "pi": "session model resume settings compact new tree", "opencode": "models sessions new compact agents help"}
+            self.send(200, json.dumps([{"name": name} for name in commands[agent].split()] if agent in commands else slash_commands(cwd)).encode())
         elif self.path == "/projects":
             self.send(200, json.dumps(project_status()).encode())
         elif m := re.fullmatch(r"/sessions/([\w-]+)/(\d+)/chat(\?.*)?", self.path):
-            if not (session := pane_session(m[1], m[2])):
-                return self.send(404)
-            msgs = chat_messages(*session)
             ansi = tmux(m[1], "capture-pane", "-p", "-e", "-t", f"%{m[2]}").stdout
             screen = CODES.sub("", ansi)
-            # The spinner line ("✻ Crunching… (12s)"); its "esc to interrupt" hint sometimes sits on the mode line instead.
-            busy = next((l.strip() for l in unframe(screen) if re.match(r"\s*[✻✶✳✢✽·*]\s+\S+…", l)), None) \
-                or ("Working…" if "esc to interrupt" in screen else None)
+            if c := agent_pane(m[1], m[2]):
+                agent, pid, cwd, cursor, title = c
+                sid, msgs = providers.conversation(agent, pid, cwd, title, screen, read_chat)
+                menu = providers.menu(agent, screen, ansi)
+                busy = "Working…" if working(agent, title, screen) else None
+                draft = providers.input_box(agent, ansi, cursor, CODES)
+                fields = {"mode": None, "draft": {"text": draft} if draft else None}
+                queued = []
+            else:
+                if not (session := pane_session(m[1], m[2])):
+                    return self.send(404)
+                msgs = chat_messages(*session)
+                # The spinner line ("✻ Crunching… (12s)"); its "esc to interrupt" hint sometimes sits on the mode line instead.
+                busy = next((l.strip() for l in unframe(screen) if re.match(r"\s*[✻✶✳✢✽·*]\s+\S+…", l)), None) \
+                    or ("Working…" if "esc to interrupt" in screen else None)
+                menu = full_menu(screen, lambda: session)
+                # Nothing waits for a Claude that's free: what's left then is from one that was stopped.
+                queued = [t for q in chat_cache.get(transcript_path(*session), (0, [], [], None))[2] if (t := said(q))] if busy or menu else []
+                fields = screen_input(ansi)
             msgs = [*map(without_patch, msgs[-600:])]
-            menu = full_menu(screen, lambda: session)
-            # Nothing waits for a Claude that's free: what's left then is from one that was stopped.
-            queued = [t for q in chat_cache.get(transcript_path(*session), (0, [], []))[2] if (t := said(q))] if busy or menu else []
             tag = hashlib.md5(json.dumps(msgs).encode()).hexdigest()[:12]  # the page says which messages it has, and they aren't sent again
-            self.send(200, json.dumps({"tag": tag, **({} if f"have={tag}" in (m[3] or "") else {"messages": msgs}), "menu": menu, "busy": busy, "queued": queued, **screen_input(ansi)}).encode())
+            self.send(200, json.dumps({"tag": tag, **({} if f"have={tag}" in (m[3] or "") else {"messages": msgs}), "menu": menu, "busy": busy, "queued": queued, **fields}).encode())
         elif m := re.fullmatch(r"/sessions/([\w-]+)/(\d+)/edits/(\w+)", self.path):
             e = edit_shown(*m.groups())
             self.send(200, json.dumps(e).encode()) if e else self.send(404)
         elif m := re.fullmatch(r"/sessions/([\w-]+)/(\d+)/screen(\?.*)?", self.path):
-            if (cols := re.search(r"[?&]cols=(\d+)", m[3] or "")) and pane_is_claude(m[1], m[2]):
+            if (cols := re.search(r"[?&]cols=(\d+)", m[3] or "")) and (pane_is_claude(m[1], m[2]) or agent_pane(m[1], m[2])):
                 phone_width(m[1], m[2], max(40, min(250, int(cols[1]))))
             r = tmux(m[1], "capture-pane", "-p", "-e", "-t", f"%{m[2]}")
             self.send(200 if r.returncode == 0 else 404, r.stdout.encode(), "text/plain; charset=utf-8")
+        elif m := re.fullmatch(r"/sessions/([\w-]+)/(\d+)/clip\?(.*)", self.path):
+            q = dict(urllib.parse.parse_qsl(m[3]))
+            try:
+                kind, data = review.clip(pane_folder(m[1], m[2]), q["base"], q["file"])
+            except (RuntimeError, OSError, KeyError, TypeError) as e:
+                return self.send(400, str(e).encode(), "text/plain")
+            self.send(200, data, kind)
         elif m := re.fullmatch(r"/sessions/([\w-]+)/(\d+)/diff(\?.*)?", self.path):
             q = dict(urllib.parse.parse_qsl((m[3] or "")[1:]))
             if not (folder := pane_folder(m[1], m[2])):
                 return self.send(404)
             try:
-                body = json.dumps(review.read(folder, q.get("base", ""), q.get("to", "")))
+                d = review.read(folder, q.get("base", ""), q.get("to", ""))
+                body = json.dumps({**d, "reviewer": providers.reviewer() if shutil.which("codex") else None})
             except Exception as e:  # not a repository, no commits yet: said in the pane
                 body = json.dumps({"error": str(e) or type(e).__name__})
             tag = hashlib.sha1(body.encode()).hexdigest()  # an open diff is asked for every few seconds and can be big
@@ -1607,13 +1958,30 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send(500, json.dumps({"error": str(e) or type(e).__name__}).encode())
             return self.send(400, b'{"error": "bad board request"}')
-        if self.path == "/projects/claude":
+        if self.path == "/projects/mission":
+            try:
+                req = json.loads(self.body())
+                sock, n = mission(project(req["name"]), req["agent"], req["worker"], req["goal"])
+            except Exception as e:
+                return self.send(400, json.dumps({"error": str(e)}).encode())
+            return self.send(200, json.dumps({"sock": sock, "n": n}).encode())
+        if self.path.startswith("/projects/") and (agent := self.path[10:]) in providers.AGENTS:
             try:
                 st = project(json.loads(self.body() or b"{}").get("name", ""))
-                n = new_window(st["session"], st["dir"], "claude")
+                _, n = open_agent({"where": st["session"] + ":0", "path": st["dir"], "sock": "default"}, [agent])
             except Exception as e:
                 return self.send(500, json.dumps({"error": str(e) or type(e).__name__}).encode())
             return self.send(200, json.dumps({"sock": "default", "n": n}).encode())
+        if m := re.fullmatch(r"/sessions/([\w-]+)/(\d+)/switch", self.path):
+            try:
+                req = json.loads(self.body())
+                sock, n = handoff(m[1], m[2], req["session"], req["target"])
+            except Exception as e:
+                return self.send(409, json.dumps({"error": str(e)}).encode())
+            return self.send(200, json.dumps({"sock": sock, "n": n}).encode())
+        if m := re.fullmatch(r"/search/([\w-]+)/dismiss", self.path):
+            recovery(claude_panes(), dismiss=m[1])
+            return self.send(200, b"{}")
         if m := re.fullmatch(r"/search/([\w-]+)/resume", self.path):
             try:
                 sock, n = resume(m[1])
@@ -1646,12 +2014,22 @@ class Handler(BaseHTTPRequestHandler):
             p = UPLOADS / f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}.{ext}"
             p.write_bytes(data)
             return self.send(200, json.dumps({"path": str(p)}).encode())
-        if m := re.fullmatch(r"/sessions/([\w-]+)/(\d+)/diff/(comment|reply|edit|delete|resolve|reviewed|send)", self.path):
+        if m := re.fullmatch(r"/sessions/([\w-]+)/(\d+)/diff/(comment|reply|edit|delete|resolve|reviewed|send|approve|assess)", self.path):
             try:
                 if not (folder := pane_folder(m[1], m[2])):
                     raise RuntimeError("This window has been closed.")
                 req = json.loads(self.body() or b"{}")
-                send_review(m[1], m[2], folder, req["base"]) if m[3] == "send" else getattr(review, m[3])(folder, **req)
+                if m[3] == "assess":
+                    if not req.get("model") or req["model"] != providers.reviewer() or not shutil.which("codex"):
+                        raise RuntimeError("High-effort Codex review is unavailable on this machine.")
+                    review.assess(folder, **req)
+                elif m[3] != "send":
+                    getattr(review, m[3])(folder, **req)
+                elif req.get("provider") in providers.AGENTS[1:]:
+                    with agent_input_lock:
+                        send_agent(m[1], m[2], req, lambda: review.prompt(folder, req["base"]))
+                else:
+                    send_review(m[1], m[2], folder, req["base"])
             except Exception as e:
                 return self.send(500, json.dumps({"error": str(e) or type(e).__name__}).encode())
             return self.send(200, b"{}")
@@ -1660,6 +2038,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, b"{}")
         if m := re.fullmatch(r"/sessions/([\w-]+)/(\d+)/send", self.path):
             req = json.loads(self.body() or b"{}")
+            if req.get("provider") in providers.AGENTS[1:]:
+                try:
+                    with agent_input_lock:
+                        send_agent(m[1], m[2], req)
+                    return self.send(200, b"{}")
+                except RuntimeError as e:
+                    return self.send(409, json.dumps({"error": str(e)}).encode())
             if not pane_is_claude(m[1], m[2]):  # never type into a pane that's become a plain shell
                 return self.send(409, b'{"error": "that pane is no longer running Claude Code"}')
             target = f"%{m[2]}"
@@ -1829,7 +2214,8 @@ class There(Handler):
     def do_GET(self):
         if self.path == "/panes":
             There.asked = time.time()
-            return self.send(200, json.dumps({"home": str(Path.home()), "panes": claude_panes()}).encode())
+            panes = claude_panes()
+            return self.send(200, json.dumps({"home": str(Path.home()), "panes": panes, "missing": recovery(panes), "available": available()}).encode())
         super().do_GET()
 
 
@@ -1864,6 +2250,10 @@ def serve_proxied():
 
 
 if __name__ == "__main__":
+    try:
+        http_server = ThreadingHTTPServer(("127.0.0.1", config.PORT), Handler)
+    except OSError as e:
+        sys.exit(f"Cannot listen on 127.0.0.1:{config.PORT}: {e}. Set port in {config.FILE} to use a different port.")
     if config.SSO:
         threading.Thread(target=serve_proxied, daemon=True).start()
     if DESKTOPS:
@@ -1875,7 +2265,7 @@ if __name__ == "__main__":
     threading.Thread(target=search.keep_up, args=(CLAUDE_HOME / "projects", parse_transcript), daemon=True).start()
     for name in whisper if VOICE else ():  # load both now, so the first words you say aren't waiting on a download
         threading.Thread(target=whisper_model, args=(name,), daemon=True).start()
-    print(f"brotty gateway on 127.0.0.1:{PORT}", flush=True)
+    print(f"brotty gateway on 127.0.0.1:{config.PORT}", flush=True)
     if not TAILSCALE and not login.stored():
         print("Nobody can use it yet: set a password with `brotty password`.", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    http_server.serve_forever()

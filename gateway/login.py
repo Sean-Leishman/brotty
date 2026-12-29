@@ -50,11 +50,16 @@ def page(wrong=False):
           'autocomplete="current-password" autofocus required><button>Log in</button></form>'
     say = "That's not the password." if wrong else "" if stored() else "No password is set yet. On the server, run: brotty password"
     return f"""<!doctype html><html lang="en"><meta charset="utf-8"><title>brotty</title>
+<link rel="icon" type="image/png" href="/favicon.png">
 <meta name="viewport" content="width=device-width, initial-scale=1"><style>
-body {{ margin: 0; min-height: 100dvh; display: grid; place-content: center; background: #1a1b26; color: #c0caf5; font: 16px system-ui, sans-serif }}
-main, form {{ display: grid; gap: 12px; width: min(300px, 80vw) }} h1 {{ font-size: 18px; margin: 0 }} p {{ margin: 0; color: #e0af68 }}
-input, button {{ font: inherit; padding: 12px; border-radius: 8px; border: 1px solid #565f89; background: #24283b; color: inherit }}
-button {{ background: #7aa2f7; color: #1a1b26; border: 0; font-weight: 600 }}
+:root {{ color-scheme: light; --bg: #faf9f5; --fg: #2b241c; --field: #edebe8; --line: #e1dfdb; --accent: #a53c0c; --ink: #fff }}
+@media (prefers-color-scheme: dark) {{
+  :root {{ color-scheme: dark; --bg: #161413; --fg: #e9e7e2; --field: #292624; --line: #37332f; --accent: #ff9658; --ink: #161413 }}
+}}
+body {{ margin: 0; min-height: 100dvh; display: grid; place-content: center; background: var(--bg); color: var(--fg); font: 16px system-ui, sans-serif }}
+main, form {{ display: grid; gap: 12px; width: min(300px, 80vw) }} h1 {{ font-size: 18px; margin: 0 }} p {{ margin: 0; color: var(--accent) }}
+input, button {{ font: inherit; padding: 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--field); color: inherit }}
+button {{ background: var(--accent); color: var(--ink); border: 0; font-weight: 600 }}
 </style><main><h1>brotty</h1>{f'<p role="alert">{html.escape(say)}</p>' if say else ""}{ask if stored() else ""}</main></html>""".encode()
 
 

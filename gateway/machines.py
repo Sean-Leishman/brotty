@@ -10,7 +10,7 @@ from pathlib import Path
 
 import config
 
-CODE = ("server", "board", "config", "login", "machines", "review", "search")
+CODE = ("server", "board", "providers", "config", "login", "machines", "review", "search")
 HERE = Path.home() / ".cache/brotty/machines"  # where ssh brings their sockets
 RETRY_S = 30
 START = """import os, sys
@@ -39,6 +39,8 @@ class Machine:
         self.to, self.name = to, to.split("@")[-1]
         self.ssh = self.wire = None  # while it's connected: the process, and the socket it made here
         self.last = []
+        self.missing = []
+        self.connected = False
 
     def keep(self):
         """Stay connected, for as long as this gateway runs."""
@@ -81,11 +83,14 @@ class Machine:
         try:
             d = json.loads(self.ask("GET", "/panes", timeout=2)[2])
         except (OSError, http.client.HTTPException, ValueError):
+            self.connected = False
             return self.last
+        self.connected = True
         for p in d["panes"]:
-            p.update(sock=f"{p['sock']}@{self.name}", machine=self.name)
+            p.update(sock=f"{p['sock']}@{self.name}", machine=self.name, available=d["available"])
             if Path(p["path"]).is_relative_to(d["home"]):  # so that a lane there sits with its project here
                 p["path"] = str(Path.home() / Path(p["path"]).relative_to(d["home"]))
+        self.missing = [{**p, "machine": self.name} for p in d["missing"]]
         self.last = d["panes"]
         return self.last
 

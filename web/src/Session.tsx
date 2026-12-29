@@ -1,11 +1,11 @@
-// A Claude Code session in tmux: a chat read from its transcript, Claude's own screen, or what it has changed.
+// A coding session in tmux, its conversation and its checkout.
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { get, type Chat, type Edit, type Said } from "./api";
+import { get, labels, type Thread, type Chat, type Edit, type Said } from "./api";
 import { Composer } from "./Composer";
 import { Count, Diff, Lines, Path } from "./Diff";
-import { ansi, md } from "./format";
-import { answerWith, now, prefer, send, set, toast, use, type View } from "./store";
-import { Head, Html, Icon, Name, Question, usePoll, useStick, useSwipe } from "./ui";
+import { ansi, duration, md, timestamp } from "./format";
+import { answerWith, now, prefer, send, set, toast, switchAgent, use, type View } from "./store";
+import { Act, Elapsed, Head, Html, Icon, modelInfo, Name, Question, usePoll, useStick, useSwipe } from "./ui";
 
 // What was said, by session, so a chat you've had open shows at once and only what's new is fetched.
 const heard = new Map<string, Pick<Chat, "tag" | "messages">>();
@@ -13,6 +13,7 @@ const before = (k: string): Chat | null => { const h = heard.get(k); return h ? 
 
 export function Session({ k, on }: { k: string; on: boolean }) {
   const e = use((s) => s.index.get(k)), other = use((s) => s.other[k]);
+  const provider = e?.t.provider ?? "claude";
   const [view, setView] = useState<View>(() => now().view), [chat, setChat] = useState<Chat | null>(() => before(k)), [text, setText] = useState(""), [gone, setGone] = useState(false), [file, setFile] = useState("");
   const [slide] = useState(() => ({ 1: " slide-l", [-1]: " slide-r" })[now().slide] ?? "");
   const pane = useRef<HTMLElement>(null), raw = useRef("");
@@ -34,28 +35,56 @@ export function Session({ k, on }: { k: string; on: boolean }) {
   useEffect(() => { if (chat && !menu && other) answerWith(k, null); }, [chat]);  // the question went away
   return <section ref={pane} className={`pane thread ${view}${on ? " on" : ""}`} data-key={k}>
     <div {...swipe}><Head k={k} title={e ? <Name t={e.t} /> : "Session"} crumb={e && [e.g.name, e.boss?.role, e.t.machine, e.t.where].filter(Boolean).join(" › ")}>
-      <span className="seg" role="group" aria-label="View">{([["chat", "Chat"], ["term", "Claude"], ["diff", "Diff"]] as const).map(([v, name]) =>
+      <span className="seg" role="group" aria-label="View">{([["chat", "Chat"], ["term", labels[provider]], ["diff", "Diff"]] as const).map(([v, name]) =>
         <button key={v} aria-pressed={v === view} onClick={() => { setView(v); setFile(""); if (v !== "diff") prefer({ view: v }); }}>{name}</button>)}</span></Head></div>
+    {e && <Summary thread={e.t} chat={chat} />}
     {view === "diff" ? <Diff k={k} on={on} pane={pane} to={file} /> : <>{view === "chat" ? <Talk k={k} chat={chat} slide={slide} diff={(path) => { setFile(path); setView("diff"); }} />
-      : <Terminal text={text} slide={slide} page={(key) => send(k, { key })} />}
+      : <Terminal text={text} slide={slide} page={provider === "claude" ? (key) => send(k, { key }) : undefined} />}
     <div className="under">
       {gone && <div className="tmenu">This window has been closed.</div>}
       {view === "chat" && menu && <div className="tmenu"><Question key={JSON.stringify(menu)} menu={menu} pick={(n) => answer({ text: n, enter: false, menu })}
-        tick={(n) => answer({ toggle: n })} submit={() => answer({ submit: true })} other={(o) => answerWith(k, o)} /></div>}
-      {view === "chat" && chat?.draft && !menu && <div className="tmenu draft"><span className="dim">{chat.draft.history || "In Claude's box, not sent"}</span>{chat.draft.text}
-        <div className="opts"><button className="go" onClick={() => answer({ key: "Enter" })}>Send</button><button onClick={() => answer({ clear: true })}>Clear</button></div></div>}
-      {on && <Composer k={k} view={view} chat={chat} again={again} />}
+        tick={(n) => answer({ toggle: n })} submit={() => answer({ submit: true })} other={(o) => answerWith(k, o)} />
+        {menu.scrollable && <button onClick={() => setView("term")}>Browse all models</button>}</div>}
+      {view === "chat" && chat?.draft && !menu && <div className="tmenu draft"><span className="dim">{chat.draft.history || `In ${labels[provider]}’s box, not sent`}</span>{chat.draft.text}
+        <div className="opts"><button className="go" onClick={() => answer({ key: "Enter", draft: chat.draft?.text })}>Send</button><button onClick={() => answer({ clear: true, draft: chat.draft?.text })}>Clear</button></div></div>}
+      {on && view === "term" && provider !== "claude" && <div id="tkeys">{["Up", "Down", "Left", "Right", "Tab", "BTab", "Escape", "Enter"].map((key) =>
+        <Act key={key} aria-label={key === "BTab" ? "Shift+Tab" : undefined} run={() => answer({ key, screen: text })}>{key === "BTab" ? "⇧Tab" : key}</Act>)}</div>}
+      {on && view === "term" && provider === "codex" && /enter (?:default|apply) · s session · esc back$/.test(text.replace(/\x1b\[[\d;:]*m/g, "").trimEnd()) &&
+        <Act run={() => answer({ key: "s", screen: text })}>Use effort for this session</Act>}
+      {on && e && <Composer k={k} view={view} chat={chat} again={again} />}
     </div></>}
   </section>;
 }
 
-function Terminal({ text, slide, page }: { text: string; slide: string; page: (key: "PPage" | "NPage") => void }) {
+function Summary({ thread: t, chat }: { thread: Thread; chat: Chat | null }) {
+  const available = use((s) => t.available ?? s.available), messages = chat?.messages ?? [];
+  const request = messages.findLast((m) => m.role === "you"), last = messages.findLast((m) => m.role === t.provider);
+  const files = [...new Set(messages.flatMap((m) => m.edit?.file ?? m.file ?? []))];
+  const next = last?.text.split("\n").filter((line) => /^\s*(?:[-*] \[ \]|(?:next steps?|remaining|blocked|todo|outstanding)\b)/i.test(line)).join(" ");
+  const pending = chat?.menu?.text || t.question || t.card?.note || next || (t.state === "working" ? "Working" : t.card?.column === "Review" ? "Ready for review" : null);
+  return <details className="recap">
+    <summary>{modelInfo(t) && <span className="dim">{modelInfo(t)}<br /></span>}Session summary · Switch agent</summary>
+    <div>
+      {t.brotty_goal && <p><b>Mission</b> {t.brotty_goal}</p>}
+      <p><b>Model</b> {t.model || "Unknown"} · <b>Effort</b> {t.effort || "Unknown"}</p>
+      {request && <p><b>Last request</b> {timestamp(request.at)} {request.text.slice(0, 400)}</p>}
+      {(last || t.claude) && <p><b>Latest update</b> {(last?.text || t.claude)?.slice(0, 900)}</p>}
+      {files.length > 0 && <p><b>Edited</b> {files.slice(-8).map((f) => f.split("/").at(-1)).join(", ")}</p>}
+      {pending && <p><b>Outstanding</b> {pending.slice(0, 400)}</p>}
+      {t.session ? <div className="opts">{available.filter((a) => a !== t.provider).map((a) =>
+        <Act key={a} run={() => switchAgent([t], a)}>Continue in {labels[a]}</Act>)}</div>
+        : <p>Switching needs an identified conversation. Finish setup or send a message first.</p>}
+    </div>
+  </details>;
+}
+
+function Terminal({ text, slide, page }: { text: string; slide: string; page?: (key: "PPage" | "NPage") => void }) {
   const size = use((s) => s.tsize), wrap = use((s) => s.wrap), box = useStick<HTMLPreElement>([text, size, wrap]), swipe = useSwipe(page), wheel = useRef(0), html = useMemo(() => ansi(text), [text]);
   return <pre {...box} {...swipe} className={"tscreen" + (wrap ? " wrap" : "") + slide} style={{ fontSize: size + "rem" }} dangerouslySetInnerHTML={{ __html: html }}
     onWheel={(ev) => {  // the computer's wheel pages Claude's history too; a trackpad fires many events per flick
       const b = ev.currentTarget, up = ev.deltaY < 0;
       if (Math.abs(ev.deltaY) < Math.abs(ev.deltaX) || (up ? b.scrollTop > 0 : b.scrollHeight - b.scrollTop - b.clientHeight > 2) || Date.now() - wheel.current < 250) return;
-      wheel.current = Date.now(); page(up ? "PPage" : "NPage");
+      wheel.current = Date.now(); page?.(up ? "PPage" : "NPage");
     }} />;
 }
 
@@ -74,6 +103,11 @@ function columns(screen: HTMLElement) {
 
 function Talk({ k, chat, slide, diff }: { k: string; chat: Chat | null; slide: string; diff: (path: string) => void }) {
   const sent = use((s) => s.pending), size = use((s) => s.csize), swipe = useSwipe();
+  const thread = use((s) => s.index.get(k)?.t);
+  const waiting = !!chat?.menu || thread?.state === "needs you";
+  // The transcript can finish a turn before the terminal clears its spinner.
+  const working = !waiting && chat?.messages.at(-1)?.duration == null && (thread?.state === "working" || !!chat?.busy);
+  const active = working || waiting;
   // Waiting messages: Claude Code's own queue (so it includes what was typed at the desk), and what you sent here that hasn't reached the queue or the transcript yet.
   const norm = (s: string) => s.replace(/\s+/g, " ").trim();
   const there = chat ? [...chat.messages.filter((m) => m.role === "you").slice(-20).map((m) => m.text), ...chat.queued].map(norm) : [];
@@ -83,19 +117,42 @@ function Talk({ k, chat, slide, diff }: { k: string; chat: Chat | null; slide: s
     const left = now().pending.filter((x) => (x.key !== k || waits(x)) && Date.now() - x.at < 30 * 60e3);
     if (left.length < now().pending.length) set({ pending: left });
   }, [chat]);
-  const box = useStick<HTMLDivElement>([chat?.messages.length, chat?.messages.at(-1)?.text, chat?.queued.length, mine.length, !!chat?.busy, size]);
-  const parts = useMemo(() => split(chat?.messages ?? []), [chat?.messages]);
+  const box = useStick<HTMLDivElement>([chat?.tag, chat?.queued.length, mine.length, working, size]);
+  const parts = useMemo(() => split(timed(chat?.messages ?? [], active)), [chat?.messages, active]);
   return <div {...box} {...swipe} className={"tchat" + slide} style={{ fontSize: size + "rem" }} aria-live="polite">
-    {parts.map((p) => p.steps ? <Steps key={p.id} k={k} steps={p.steps} diff={diff} /> : <Msg key={p.id} role={p.role} text={p.text} />)}
-    {[...(chat?.queued ?? []).map((text) => [text, "Queued"]), ...mine.map((x) => [x.text, Date.now() - x.at < 10e3 ? "Sending" : "Sent"])]
+    {parts.map((p) => p.steps ? <Steps key={p.id} k={k} steps={p.steps} diff={diff} /> : <Msg key={p.id} role={p.role} text={p.text} at={p.at} duration={p.duration} elapsed={p.elapsed} />)}
+    {[...(chat?.queued ?? []).map((text) => [text, "Queued"]), ...mine.map((x) => [x.text, (Date.now() - x.at < 10e3 ? "Sending" : "Sent") + " · " + timestamp(new Date(x.at).toISOString())])]
       .map(([text, how], i) => <div className="msg you pending" key={i}>{text}<span>{how}</span></div>)}
-    {chat?.busy && <div className="busy">{chat.busy.replace(/^\S\s+/, "").replace(/\s*·?\s*esc to interrupt/, "")}</div>}
+    {working && <div className="busy">{thread?.started ? <>Working <Elapsed since={thread.started} /></>
+      : chat?.busy?.replace(/^\S\s+/, "").replace(/\s*·?\s*esc to interrupt/, "") || "Working…"}</div>}
     {chat && !parts.length && !mine.length && <p className="dim">Nothing said yet.</p>}
   </div>;
 }
-export const Msg = memo(({ role, text }: { role: string; text: string }) => role === "claude" ? <Html className="msg md" html={md(text)} /> : <div className={"msg " + role}>{text}</div>);
+type Timing = { at?: string; duration?: number; elapsed?: number };
+export const Msg = memo(({ role, text, at, duration: worked, elapsed }: { role: string; text: string } & Timing) => {
+  const stamp = timestamp(at), time = stamp && <time dateTime={at}>{stamp}</time>;
+  if (!(role in labels)) return <><div className={"msg " + role}>{text}</div>{time}</>;
+  const took = worked != null ? "Worked for " + duration(worked) : elapsed != null ? duration(elapsed) + " elapsed" : "";
+  return <>
+    {(stamp || took) && <div className="when">{took}{took && stamp && " · "}{time}</div>}
+    <Html className="msg md" html={md(text)} />
+  </>;
+});
 
-type Part = { id: string; role: Said["role"]; text: string; steps?: Said[] };
+// When a provider only records timestamps, show the gap to the last reply once the turn is over.
+export function timed<T extends Said>(messages: T[], active = false): (T & Timing)[] {
+  let start = NaN;
+  return messages.map((m, i) => {
+    if (m.role === "you") start = Date.parse(m.started ?? m.at ?? "");
+    if (m.role === "you" || m.role === "tool" || m.duration != null) return m;
+    const next = messages[i + 1];
+    if (next ? next.role !== "you" || (next.started && Date.parse(next.started) === start) : active) return m;
+    const elapsed = Date.parse(m.at ?? "") - start;
+    return elapsed >= 0 ? { ...m, elapsed } : m;
+  });
+}
+
+type Part = Timing & { id: string; role: Said["role"]; text: string; steps?: Said[] };
 /** The transcript with each run of tool calls as one part. The gateway sends the last 600 messages, so
     positions shift; a part is known by its text, and how many the same came before. */
 function split(messages: Said[]) {

@@ -90,6 +90,14 @@ def test_threads_nest_under_their_orchestrator_and_say_what_needs_you():
     [far] = board.tree([pane("2", "/p/shop", meta="meta"), pane("9", board.LANES / "film/cut", by="meta /p/shop")], projects, [])["groups"]
     assert far["name"] == "Shop" and [k["n"] for k in far["threads"][0]["kids"]] == ["9"]  # started from another project
 
+    # A hand-written card for a remote lane has no local checkout. The previous agent is still open.
+    remote = lambda n, state: {**pane(n, board.LANES / "film/cut", by="meta /p/shop", state=state), "sock": "default@box", "machine": "box"}
+    task = {**card("brief", "Needs you", "meta"), "task": "cut: trim the film"}
+    for state in ("needs you", "idle"):
+        out = board.tree([pane("2", "/p/shop", meta="meta"), remote("9", "idle"), remote("10", state)], projects, [task])
+        assert out["needs"] == ([{"kind": "question", "group": "Shop", "sock": "default@box", "n": "10", "card": "brief"}]
+                                if state == "needs you" else [])
+
 
 def test_a_question_partly_off_the_screen_says_so():
     rule, panel = "─" * 60, lambda lines: "\n".join(f"{l:<62}│ side panel" for l in lines)
@@ -191,6 +199,9 @@ def test_a_server_with_none_of_the_rest():
         assert "isn't up" in python("1").stderr
         (home / ".config/brotty/password").write_text("aa:bb")
         assert run("server.PAGE_URL") == "http://localhost:8765"
+        with (home / ".config/brotty/config.toml").open("a") as f:
+            f.write("port = 8877\n")
+        assert run("server.PAGE_URL") == "http://localhost:8877"
 
 
 if __name__ == "__main__":

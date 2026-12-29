@@ -3,8 +3,8 @@
 Claude Code runs in a terminal. That works until you have a few of them going and walk away: one stops to ask you something, and waits
 until you're back at the keyboard.
 
-brotty is a web page that shows every Claude Code session on your machine, puts the ones that need you on top, and lets you answer from
-your phone.
+brotty shows Claude Code, Codex, OpenCode and Pi sessions in tmux. Answer questions, review diffs and
+[continue a conversation in another agent](docs/using.md#switch-agents) from your phone.
 
 | See what needs you | Talk to it | Check its work |
 |---|---|---|
@@ -15,7 +15,7 @@ your phone.
 
 <img src="docs/how-it-works.svg" alt="Your phone or laptop opens a web page. brotty, on your machine, reads the screens of the Claude Code sessions in tmux and types your answers into them.">
 
-Your sessions stay what they are: Claude Code in [tmux](https://github.com/tmux/tmux/wiki), on your own machine, with your own login.
+Your agents run in [tmux](https://github.com/tmux/tmux/wiki), on your own machine, with your own login.
 tmux keeps them running when you close the terminal. brotty finds them, reads what they show, and types what you tell it to, as you would.
 
 So you can start something at your desk, answer from the sofa, and carry on at your desk. If you stop brotty, your sessions don't notice.
@@ -32,7 +32,8 @@ On a computer, sessions open side by side.
 
 ## Try it
 
-You need Linux with tmux, git, Python 3.11 or later, [uv](https://docs.astral.sh/uv/), Node 22, and Claude Code, logged in.
+You need Linux with tmux, git, Python 3.11 or later, [uv](https://docs.astral.sh/uv/), Node 22 and a signed-in agent.
+The examples below use Claude Code.
 
     git clone https://github.com/Sean-Leishman/brotty && cd brotty
     (cd web && npm ci && npm run build)

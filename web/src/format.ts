@@ -2,6 +2,17 @@
 export const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 export const plain = (t: string) => t.replace(/[*_`#]/g, "");
 export const ago = (t: number) => { const m = Math.floor((Date.now() / 1000 - t) / 60); return m < 1 ? "now" : m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`; };
+const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const calendar = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+export function timestamp(at?: string) {
+  if (!at || !Number.isFinite(Date.parse(at))) return "";
+  const d = new Date(at);
+  return (d.toDateString() === new Date().toDateString() ? "" : calendar.format(d) + " · ") + clock.format(d);
+}
+export function duration(ms: number) {
+  const s = Math.max(0, Math.floor(ms / 1000)), m = Math.floor(s / 60);
+  return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
+}
 
 const spans = (s: string) => s.replace(/`([^`]+)`/g, "<code>$1</code>")
   .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")

@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
-import { get, post } from "./api";
+import { get, labels, post } from "./api";
 import { inline } from "./format";
-import { check, close, focusPane, load, now, open, prefer, set, startClaude, toast, use, useWaiting, useWide, wide } from "./store";
+import { check, close, focusPane, load, now, open, prefer, set, startAgent, toast, use, useWaiting, useWide, wide } from "./store";
 import { AgentPane } from "./Agent";
 import { LessonPane } from "./Lesson";
 import { PastPane } from "./Search";
 import { Session } from "./Session";
 import { CardRow, Row, Side, Tabs } from "./Threads";
 import { Act, Head, Html, Icon, Sheet } from "./ui";
+import { Workflow } from "./Workflow";
 import { speak } from "./voice";
 
 export function App() {
@@ -31,28 +32,32 @@ export function App() {
   </div>;
 }
 function Pane({ k, on }: { k: string; on: boolean }) {
+  if (["missions", "review", "briefing"].includes(k)) return <Workflow k={k} on={on} />;
   return k === "learn" ? <LessonPane k={k} on={on} /> : k.startsWith("a:") ? <AgentPane k={k} on={on} /> : k.startsWith("p:") ? <Notes k={k} on={on} /> : k.startsWith("f:") ? <PastPane k={k} on={on} /> : <Session k={k} on={on} />;
 }
 
 /** A project's notes: what it is, where it was left and what's next, from the `project_list` command (server.py, project_status). */
 function Notes({ k, on }: { k: string; on: boolean }) {
+  const available = use((s) => s.available);
   const name = k.slice(2), p = use((s) => s.projects.find((x) => x.name === name)), g = use((s) => s.groups.find((x) => x.name === name)), [queued, setQueued] = useState<string[]>([]);
   const queue = async (task: string) => { const r = await post("/board/add", { project: name, task }); if (r.error) return toast(r.error); setQueued((q) => [...q, task]); load(); };
   return <section className={"pane project" + (on ? " on" : "")} data-key={k}>
     <Head k={k} title={name} crumb={p && `tmux ${p.session} · ${p.dir.replace(/^\/home\/[^/]+/, "~")}`} />
-    {p && <div className="pbody">
-      {p.stale && <p className="stale">{p.stale}</p>}
-      {p.overview && <Html html={inline(p.overview)} />}
+    <div className="pbody">
+      {p?.stale && <p className="stale">{p.stale}</p>}
+      {p?.overview && <Html html={inline(p.overview)} />}
       {g && <><h3>Threads</h3><div className="group"><ul>{g.threads.map((t) => <Row key={t.key} t={t} kids={t.kids} cards={t.cards} />)}{g.cards.map((c) => <CardRow key={c.id} c={c} />)}</ul></div></>}
-      {p.last && <><h3>Last</h3><Html html={inline(p.last)} /></>}
-      {p.next.length > 0 && <><h3>Next{p.next_date && p.next_date !== p.log_date && ` (from ${p.next_date})`}</h3>
+      {p?.last && <><h3>Last</h3><Html html={inline(p.last)} /></>}
+      {p && p.next.length > 0 && <><h3>Next{p.next_date && p.next_date !== p.log_date && ` (from ${p.next_date})`}</h3>
         <ol>{p.next.map((x) => <li key={x}><Html html={inline(x)} /><Act disabled={queued.includes(x)} run={() => queue(x)}>{queued.includes(x) ? "Queued" : "Queue"}</Act></li>)}</ol></>}
-      <Act className="go" run={() => startClaude(name)}>Start Claude here</Act>
-    </div>}
+      {p && available.map((a) => <Act key={a} className="go" run={() => startAgent(name, a)}>Start {labels[a]} here</Act>)}
+      {!p && !g && <p className="dim">No sessions open in this project.</p>}
+    </div>
   </section>;
 }
 
 function New() {
+  const available = use((s) => s.available);
   const projects = use((s) => s.projects), full = use((s) => s.full), can = use((s) => s.can), here = use((s) => (s.focus?.startsWith("p:") ? s.focus.slice(2) : s.index.get(s.focus!)?.g.name));
   const [picked, setPicked] = useState(""), [task, setTask] = useState("");
   const name = picked || (projects.find((p) => p.name === here) ?? projects[0])?.name || "";
@@ -70,7 +75,7 @@ function New() {
   return <Sheet name="new" title="New">
     <h3>In a project</h3>
     <div className="stack"><select aria-label="Project" value={name} onChange={(e) => setPicked(e.target.value)}>{projects.map((p) => <option key={p.name}>{p.name}</option>)}</select>
-      <Act run={() => startClaude(name)}>Claude session<small>A new tmux window in that project</small></Act>
+      {available.map((provider) => <Act key={provider} run={() => startAgent(name, provider)}>{labels[provider]} session<small>A new tmux window in that project</small></Act>)}
       <form onSubmit={(e) => { e.preventDefault(); queue(); }}><input placeholder="Or a task to queue" aria-label="Task" autoComplete="off" value={task} onChange={(e) => setTask(e.target.value)} /><button>Queue</button></form></div>
     {can.desktops && <><h3>On its own desktop</h3>
     {full ? <p className="dim">All the desktops this box can hold are running. End one first.</p> : <div className="stack">
@@ -82,7 +87,7 @@ function New() {
   </Sheet>;
 }
 
-const SCHEMES = { night: "Tokyo Night", graphite: "Graphite", catppuccin: "Catppuccin", gruvbox: "Gruvbox", nord: "Nord", light: "Light" };  // their colours: app.css
+const SCHEMES = { "orange-light": "Orange Light", "orange-dark": "Orange Dark", night: "Tokyo Night", graphite: "Graphite", catppuccin: "Catppuccin", gruvbox: "Gruvbox", nord: "Nord", light: "Light" };  // their colours: app.css
 type Alerts = { notify_needs: boolean; notify_done: boolean; own_bot: boolean };
 function Settings() {
   const { csize, tsize, wrap, mode, checks, sheet, scheme, can } = use((s) => s), [alerts, setAlerts] = useState<Alerts | null>(null);
@@ -92,9 +97,9 @@ function Settings() {
   const alert = (k: "notify_needs" | "notify_done", name: string) => <Act aria-pressed={!!alerts?.[k]} run={async () => { const r = await post<Alerts>("/settings", { [k]: !alerts?.[k] }); r.error ? toast(r.error) : setAlerts(r as Alerts); }}>{name}</Act>;
   return <Sheet name="settings" title="Settings">
     <div id="schemes" role="group" aria-label="Colours">{Object.entries(SCHEMES).map(([k, name]) => <button key={k} data-scheme={k} aria-pressed={k === scheme} onClick={() => { prefer({ scheme: k }); document.documentElement.dataset.scheme = k; }}>
-      <span>{name}</span>{["amber", "green", "blue"].map((c) => <i key={c} style={{ background: `var(--${c})` }} />)}</button>)}</div>
+      <span>{name}</span>{["accent", "amber", "green"].map((c) => <i key={c} style={{ background: `var(--${c})` }} />)}</button>)}</div>
     <div className="opt">Chat text <small className="dim">{Math.round(csize * 100)}%</small>{size("csize", 0.6, 1.3)}</div>
-    <div className="opt">Claude's screen <small className="dim">{Math.round(tsize * 100)}%</small>{size("tsize", 0.4, 1.1)}</div>
+    <div className="opt">Terminal text <small className="dim">{Math.round(tsize * 100)}%</small>{size("tsize", 0.4, 1.1)}</div>
     <div className="opt">Wrap its long lines<span><button aria-pressed={wrap} onClick={() => prefer({ wrap: !wrap })}>Wrap</button></span></div>
     {(can.desktops || can.lessons) && <div className="opt">Agents and lessons<span className="seg">{(["voice", "text"] as const).map((m) => <button key={m} aria-pressed={m === mode} onClick={() => prefer({ mode: m })}>{m === "voice" ? "Voice" : "Text"}</button>)}</span></div>}
     <div className="opt">Telegram<span>{alert("notify_needs", "Needs you")}{alert("notify_done", "Finished")}</span></div>

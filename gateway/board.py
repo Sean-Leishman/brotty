@@ -211,9 +211,20 @@ def tree(panes, projects, cs):
             if (boss := metas_of.get(place({"path": repo, "where": ""}, projects)[0], {}).get(by) or orchestrator_of(t, metas)) and boss is not t:
                 g["threads"].remove(t)
                 boss["kids"].append(t)
-        for c in loose:
-            if (c["project"] or "No project") == g["name"]:
-                metas.get(c["by"], g)["cards"].append(c)
+    # A remote lane can finish nesting after its orchestrator's group. Its board entry
+    # uses "lane: task" because it has no checkout on this machine.
+    for c in loose:
+        name = c["project"] or "No project"
+        owner = metas_of[name].get(c["by"])
+        if owner and c["column"] == "Needs you" and not (c["lane"] or c["chat"]) and ":" in c["task"]:
+            lane = c["task"].split(":", 1)[0]
+            matches = [t for t in owner["kids"] if t.get("machine") and t["lane"] == lane]
+            if len({(t["sock"], t["path"]) for t in matches}) == 1:
+                current = max(matches, key=lambda t: int(t["n"]))
+                if not current["card"]:
+                    current["card"] = c
+                    continue
+        (owner or groups[name])["cards"].append(c)
 
     needs = {"question": [], "review": [], "finished": []}
     for g in groups.values():
@@ -227,7 +238,7 @@ def tree(panes, projects, cs):
                 elif t["done"] and t is boss:  # a lane's orchestrator checks its work first
                     needs["finished"].append(item)
         for c in g["cards"] + [c for t in g["threads"] for c in t["cards"]]:
-            if c["column"] in ("Needs you", "Review"):  # a lane brotty can't follow (Codex, another machine), or closed
+            if c["column"] in ("Needs you", "Review"):  # a lane brotty can't follow, or closed
                 needs["question" if c["column"] == "Needs you" else "review"].append({"group": g["name"], "card": c["id"]})
     return {"groups": [g for g in groups.values() if g["threads"] or g["cards"]], "needs": [{"kind": k, **i} for k, items in needs.items() for i in items]}
 
@@ -273,7 +284,7 @@ def show():
 
 
 def gateway(path, body=None):
-    req = urllib.request.Request(f"http://127.0.0.1:8765{path}", None if body is None else json.dumps(body).encode(),
+    req = urllib.request.Request(f"http://127.0.0.1:{config.PORT}{path}", None if body is None else json.dumps(body).encode(),
                                  {"Content-Type": "application/json", "X-Brotty": "1", "Cookie": login.cookie()})
     try:
         return json.loads(urllib.request.urlopen(req, timeout=130).read() or b"{}")
@@ -338,7 +349,10 @@ def ask():
         if not key or (option and option["other"]):  # its own window has the box to type in
             return go(t["sock"], t["n"])
         if option:
-            res = gateway(f"/sessions/{t['sock']}/{t['n']}/send", {"text": key, "enter": False, "menu": t["menu"]})
+            answer = {"text": key, "enter": False, "menu": t["menu"]}
+            if t.get("provider", "claude") != "claude":
+                answer.update(provider=t["provider"], session=t["session"])
+            res = gateway(f"/sessions/{t['sock']}/{t['n']}/send", answer)
             if not res.get("error"):
                 answered[t["sock"], t["n"]] = t["menu"]
             print(res.get("error") or f"{option['label']}. Looking for the next one…")

@@ -5,7 +5,7 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP, Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "gateway"))
-import login, review
+import config, login, review
 
 CONTAINER = os.environ.get("BROTTY_CONTAINER", "brotty-desktop")
 AGENT = os.environ.get("BROTTY_AGENT", "brotty")
@@ -75,7 +75,7 @@ def say(line: str) -> str:
     return "said"
 
 def _ask_user(action: str, summary: str) -> str:
-    req = urllib.request.Request("http://127.0.0.1:8765/approval/request", method="POST",
+    req = urllib.request.Request(f"http://127.0.0.1:{config.PORT}/approval/request", method="POST",
                                  data=json.dumps({"agent": AGENT, "action": action, "summary": summary}).encode(),
                                  headers={"X-Brotty": "1", "Content-Type": "application/json", "Cookie": login.cookie()})
     try:

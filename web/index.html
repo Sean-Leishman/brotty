@@ -8,9 +8,11 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="brotty">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/favicon.png">
 <title>brotty</title>
 <!-- here, not in the app, so the page never flashes the default colours first -->
-<script>document.documentElement.dataset.scheme = localStorage.getItem("brotty-scheme") ?? "night";</script>
+<script>document.documentElement.dataset.scheme = localStorage.getItem("brotty-scheme") ?? (matchMedia("(prefers-color-scheme: dark)").matches ? "orange-dark" : "orange-light");</script>
 </head>
 <body>
 <div id="root"></div>

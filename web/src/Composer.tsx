@@ -1,6 +1,6 @@
 // The message box: in the focused pane, with a draft kept for each session.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { get, post, type Chat } from "./api";
+import { get, labels, post, type Chat } from "./api";
 import { answerWith, at, now, prefer, send, set, toast, use, type Attachment, type View } from "./store";
 import { closeMic, hear, openMic } from "./voice";
 import { Act, Hold, Icon, useSwipe } from "./ui";
@@ -12,6 +12,7 @@ type Command = { name: string; desc?: string };
 const commands: Record<string, Promise<Command[]>> = {};
 
 export function Composer({ k, view, chat, again }: { k: string; view: View; chat: Chat | null; again: () => void }) {
+  const provider = use((s) => s.index.get(k)?.t.provider) ?? "claude";
   const draft = use((s) => s.drafts[k]) ?? EMPTY, other = use((s) => s.other[k]), voice = use((s) => s.mode === "voice" && s.can.voice), cwd = use((s) => s.index.get(k)?.t.cwd) ?? "", keys = use((s) => s.keys);
   const [note, setNote] = useState(""), [cmds, setCmds] = useState<Command[]>([]);
   const box = useRef<HTMLTextAreaElement>(null), file = useRef<HTMLInputElement>(null), swipe = useSwipe();
@@ -22,7 +23,7 @@ export function Composer({ k, view, chat, again }: { k: string; view: View; chat
   useLayoutEffect(() => { const b = box.current!; b.style.height = "auto"; b.style.height = b.scrollHeight + "px"; }, [draft.text]);
   // "/" lists the session's commands (Claude Code's own, your skills, the project's and the plugins'). They're asked for
   // before you type it, and again when you do if that failed: a tab can stay open for days.
-  const from = at(k) + "/commands?cwd=" + encodeURIComponent(cwd), typed = draft.text.match(/^\/(\S*)$/)?.[1].toLowerCase(), slash = typed !== undefined;
+  const from = at(k) + "/commands?agent=" + provider + "&cwd=" + encodeURIComponent(cwd), typed = draft.text.match(/^\/(\S*)$/)?.[1].toLowerCase(), slash = typed !== undefined;
   useEffect(() => { (commands[from] ??= get<Command[]>(from)).then(setCmds, () => { delete commands[from]; }); }, [from, slash]);
   const hits = typed === undefined ? [] : cmds.filter((c) => c.name.toLowerCase().includes(typed))
     .sort((a, b) => Number(b.name.toLowerCase().startsWith(typed)) - Number(a.name.toLowerCase().startsWith(typed))).slice(0, 8);
@@ -77,18 +78,18 @@ export function Composer({ k, view, chat, again }: { k: string; view: View; chat
       <div className="bar">
         <button aria-label="Send an image" onClick={() => file.current!.click()}><Icon name="image" /></button>
         <input ref={file} type="file" accept="image/*,video/*" multiple hidden onChange={(e) => { const f = [...e.target.files!]; e.target.value = ""; attach(f); }} />
-        {view === "chat" && <button aria-label="Keys" aria-pressed={keys} onClick={() => prefer({ keys: !keys })}><Icon name="keys" /></button>}
+        {provider === "claude" && view === "chat" && <button aria-label="Keys" aria-pressed={keys} onClick={() => prefer({ keys: !keys })}><Icon name="keys" /></button>}
         {view === "chat" && chat?.mode && <select aria-label="Claude's mode" value={chat.mode} onChange={(e) => send(k, { mode: e.target.value }).then(again)}>
           {Object.entries(MODES).map(([v, name]) => <option key={v} value={v}>{name}</option>)}</select>}
         <span className="gap">{note && draft.text && note}</span>
-        {view === "chat" && chat?.busy && <Act className="halt" aria-label="Stop Claude" run={() => press("Escape")}><Icon name="stop" /></Act>}
+        {view === "chat" && chat?.busy && <Act className="halt" aria-label={`Stop ${labels[provider]}`} run={() => press("Escape")}><Icon name="stop" /></Act>}
         {voice && !deaf && <Hold id="tmic" aria-label="Hold to talk" mic={listen} begin={() => setNote("Listening…")} partial={(t) => put({ text: before.current + t })} done={heard}><Icon name="mic" /></Hold>}
         {/* Sends on touch, before the keyboard closes: closing it moves the page, and on iPhone the button
             would slide out from under the finger before a normal tap registered. The click is for keyboards. */}
         <button id="tsend" className="go" aria-label="Send" disabled={!draft.text.trim() && !draft.att.length} onPointerDown={(e) => { e.preventDefault(); submit(); }} onClick={(e) => { if (!e.detail) submit(); }}><Icon name="up" /></button>
       </div>
     </div>
-    {allKeys && <div id="tkeys" {...swipe}>{KEYS.filter(([key]) => view === "term" || !key.endsWith("Page")).map(([key, label, title]) =>
+    {provider === "claude" && allKeys && <div id="tkeys" {...swipe}>{KEYS.filter(([key]) => view === "term" || !key.endsWith("Page")).map(([key, label, title]) =>
       <button key={key} title={title} aria-label={title} onClick={() => press(key)}>{label}</button>)}</div>}
   </div>;
 }

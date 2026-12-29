@@ -9,7 +9,6 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).parent))
-import board, machines, server
 
 SSH = """#!/bin/sh
 while [ $# -gt 2 ]; do [ "$1" = -L ] && { here=${2%%:*}; there=${2#*:}; }; shift; done
@@ -31,6 +30,9 @@ def until(what, s=15):
 
 def test_a_session_on_another_machine():
     with tempfile.TemporaryDirectory() as tmp:
+        os.environ.update(HOME=tmp, TMUX_TMPDIR=tmp)
+        os.environ.pop("XDG_CONFIG_HOME", None)
+        import board, machines, server
         far, tools = Path(tmp) / "far", Path(tmp) / "bin"
         lane = far / "Projects/.worktrees/app/fix"
         lane.mkdir(parents=True); tools.mkdir(); (far / ".claude/sessions").mkdir(parents=True)
@@ -55,6 +57,7 @@ def test_a_session_on_another_machine():
         try:
             [pane] = until(lambda: (p := box.panes()) and p[0]["menu"] and p)
             assert (pane["sock"], pane["machine"], pane["state"]) == ("default@box", "box", "needs you")
+            assert "box" not in ask("GET", "/threads")[1]["offline"]
             [group] = board.tree([pane], [{"name": "App", "dir": str(Path.home() / "Projects/app"), "session": "app"}], [])["groups"]
             assert (group["name"], group["threads"][0]["lane"]) == ("App", "fix")  # with the project's own threads
 
@@ -70,6 +73,7 @@ def test_a_session_on_another_machine():
             box.ssh.terminate()
             until(lambda: not box.wire)
             assert box.panes() == [] and ask("GET", key + "/chat")[0] == 502 and not folder.exists()
+            assert "box" in ask("GET", "/threads")[1]["offline"]
         finally:
             tmux("kill-server")
             if box.wire:

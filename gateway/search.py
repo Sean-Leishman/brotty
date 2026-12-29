@@ -1,8 +1,8 @@
-"""Search in what you and Claude have said, in every conversation Claude Code still keeps, open or closed.
+"""Search in coding agent conversations, open or closed.
 
 All the words must be in one message; the last characters of each may be missing. Prefixes narrow it:
 
-    you:  claude:       only what you said, or only what Claude said
+    you:  claude:  codex:  opencode:  pi:  only what that participant said
     in:brotty           only conversations whose project or title has this in it
     file:server.py      only conversations that edited such a file
     "two words"  -word  exactly these, one after the other; without this word
@@ -13,6 +13,8 @@ The index is a cache: delete it and it's made again.
 """
 import contextlib, functools, importlib.util, json, os, re, sqlite3, threading, time
 from pathlib import Path
+
+import providers
 
 READS = 2  # raise it when there's more to read in a transcript than before: the index is then made again
 DB = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "brotty/search.db"
@@ -64,7 +66,7 @@ def read(root, parse):
     """Take in what the transcripts under `root` have gained since last time. `parse` is server.parse_transcript."""
     with index() as db:
         known, there = {r["file"]: r for r in db.execute("select * from talks")}, set()
-        for p in root.glob("*/*.jsonl"):
+        for p in [*root.glob("*/*.jsonl"), *(providers.HOME / "sessions").glob("*/*/*/rollout-*.jsonl")]:
             try:
                 size = p.stat().st_size
             except OSError:
@@ -77,12 +79,46 @@ def read(root, parse):
                 forget(db, t["sid"])
                 t = None
             take_in(db, p, t, parse)
+        for p in providers.PI.glob("*/*_*.jsonl"):
+            file = str(p)
+            there.add(file)
+            try:
+                size = p.stat().st_size
+                if file in known and known[file]["done"] == size:
+                    continue
+                with p.open("rb") as f:
+                    meta = json.loads(f.readline())
+                index_messages(db, "pi-" + meta["id"], file, size, meta["cwd"], None, list(providers.pi_messages(p)))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+        try:
+            for key, cwd, title, updated in providers.open_sessions():
+                sid = "opencode-" + key
+                there.add(sid)
+                if sid not in known or updated != known[sid]["done"]:
+                    index_messages(db, sid, sid, updated, cwd, title, list(providers.open_messages(key)))
+        except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+            there.update(file for file in known if file.startswith("opencode-"))
         for file in known.keys() - there:  # Claude Code deletes old conversations, and so do we
             forget(db, known[file]["sid"])
 
 
+def index_messages(db, sid, file, done, cwd, title, messages):
+    forget(db, sid)
+    at = ""
+    for m in messages:
+        at = m["at"]
+        if m.get("file"):
+            db.execute("insert or replace into edits values(?, ?, ?)", (sid, m["file"], at))
+        elif m["role"] != "tool":
+            db.execute("insert into said values(?, ?, ?, ?)", (m["text"], sid, m["role"], at))
+            title = title or " ".join(m["text"].split())[:80]
+    db.execute("insert or replace into talks values(?, ?, ?, ?, ?, 0, ?)", (sid, file, done, cwd, title, at))
+
+
 def take_in(db, p, t, parse):
-    sid, done = p.stem, t["done"] if t else 0
+    is_codex = p.is_relative_to(providers.HOME / "sessions")
+    sid, done = providers.session_id(p) if is_codex else p.stem, t["done"] if t else 0
     cwd, title, named, at = (t["cwd"], t["title"], t["named"], t["at"]) if t else (None, None, 0, "")
     with p.open("rb") as f:
         f.seek(done)
@@ -90,17 +126,31 @@ def take_in(db, p, t, parse):
             if not line.endswith(b"\n"):
                 break  # still being written
             done += len(line)
-            if m := re.match(rb'\{"type":"(ai|custom)-title"', line):
-                if m[1] == b"custom" or not named:  # the name you gave it stays
-                    title, named = json.loads(line)[f"{m[1].decode()}Title"], m[1] == b"custom"
-                continue
-            # Most of a transcript is what tools returned, which nobody searches for.
-            if not re.search(rb'"type":"(user|assistant|queued_command)"', line) or b'"type":"tool_result"' in line:
-                continue
-            text = line.decode(errors="replace")
-            at = m[1] if (m := re.search(r'"timestamp":"([^"]+)"', text)) else at
-            cwd = cwd or ((m := re.search(r'"cwd":"([^"]+)"', text)) and m[1])
-            for said in parse([text], True):
+            if is_codex:
+                if not cwd:
+                    try:
+                        if not providers.main_thread(p):
+                            return
+                        cwd = json.loads(line)["payload"]["cwd"]
+                    except (ValueError, KeyError):
+                        return
+                messages = providers.read(line)
+                if not messages:
+                    continue
+                at = json.loads(line).get("timestamp", at)
+            else:
+                if m := re.match(rb'\{"type":"(ai|custom)-title"', line):
+                    if m[1] == b"custom" or not named:  # the name you gave it stays
+                        title, named = json.loads(line)[f"{m[1].decode()}Title"], m[1] == b"custom"
+                    continue
+                # Most of a transcript is what tools returned, which nobody searches for.
+                if not re.search(rb'"type":"(user|assistant|queued_command)"', line) or b'"type":"tool_result"' in line:
+                    continue
+                text = line.decode(errors="replace")
+                at = m[1] if (m := re.search(r'"timestamp":"([^"]+)"', text)) else at
+                cwd = cwd or ((m := re.search(r'"cwd":"([^"]+)"', text)) and m[1])
+                messages = parse([text], True)
+            for said in messages:
                 if "edit" in said:
                     db.execute("insert or replace into edits values(?, ?, ?)", (sid, said["edit"]["file"], at))
                 elif said["role"] != "tool":
@@ -113,9 +163,9 @@ def take_in(db, p, t, parse):
 def asked(q):
     """(the words, as FTS5 wants them; the plain words; who; in; file) of a search."""
     words, plain, who, within, file, nots = [], [], None, None, None, []
-    for minus, prefix, exact, word in re.findall(r'(-?)(?:(you|claude|in|file):)?(?:"([^"]*)"?|([^\s"]*))', q):
+    for minus, prefix, exact, word in re.findall(r'(-?)(?:(you|claude|codex|opencode|pi|in|file):)?(?:"([^"]*)"?|([^\s"]*))', q):
         value = exact or word
-        if prefix in ("you", "claude"):
+        if prefix in ("you", *providers.AGENTS):
             who = prefix
         elif prefix:
             within, file = (value or within, file) if prefix == "in" else (within, value or file)
@@ -176,11 +226,24 @@ def find(q, place):
             f"select rowid, sid, who, at, {shown} as shown from said where {where} order by at desc limit 3000", {"match": match, "who": who})))
 
 
+def briefing(since, place):
+    """The last agent update and edits per conversation, including ones closed overnight."""
+    with index() as db:
+        talks = pick_talks(db, place, None, None)
+        rows = db.execute("""select sid, who, substr(text,1,600) as update_text, max(julianday(at)) as last
+                             from said where who != 'you' and julianday(at) >= julianday(?, 'unixepoch')
+                             group by sid order by last desc""", (since,))
+        edits = dict(db.execute("select sid, count(*) from edits where julianday(at) >= julianday(?, 'unixepoch') group by sid", (since,)))
+        return [{"sid": r["sid"], "project": talks[r["sid"]]["project"], "title": talks[r["sid"]]["title"],
+                 "provider": r["who"], "text": r["update_text"], "files": edits.get(r["sid"], 0)}
+                for r in rows if r["sid"] in talks]
+
+
 def talk(sid, place):
     """One whole conversation, without what Claude did."""
     with index() as db:
         t = pick_talks(db, place, None, None).get(sid)
-        return t and {**t, "messages": [dict(r) for r in db.execute("select rowid as id, who as role, text from said where sid = ? order by rowid", (sid,))]}
+        return t and {**t, "messages": [dict(r) for r in db.execute("select rowid as id, who as role, text, at from said where sid = ? order by rowid", (sid,))]}
 
 
 def folder(sid):

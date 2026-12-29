@@ -4,14 +4,17 @@ finds it by meaning. On throwaway transcripts, read by the real parser.
 Run: python3 gateway/test_search.py
 With the search by meaning: uv run --no-project --with faster-whisper python gateway/test_search.py
 """
-import functools, json, sys, tempfile
+import functools, json, os, sqlite3, sys, tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).parent))
 tmp = tempfile.TemporaryDirectory()
 ROOT = Path(tmp.name) / "projects"
-import search, server
+os.environ.setdefault("XDG_CACHE_HOME", str(Path.home() / ".cache"))
+os.environ.update(HOME=tmp.name, CODEX_HOME=tmp.name + "/.codex", XDG_DATA_HOME=tmp.name + "/data")
+os.environ.pop("PI_CODING_AGENT_SESSION_DIR", None)
+import providers, search, server
 
 search.DB = Path(tmp.name) / "cache/search.db"  # not by XDG_CACHE_HOME: the model is looked for there too
 
@@ -57,6 +60,7 @@ def test_words_and_prefixes():
         assert found(q) == sids, (q, found(q))
     [t] = search.find("receipt", lambda cwd: "P")
     assert (t["title"], t["project"], t["hits"][0]["who"], t["hits"][0]["text"].split(" printer")[0]) == ('The "till"', "P", "claude", "The \2receipt\3"), t
+    assert search.talk("till", str)["messages"][0]["at"] == "2026-12-26T10:01:00Z"
     assert [m["role"] for m in search.talk("till", str)["messages"]] == ["you", "claude"] and search.talk("nobody", str) is None
     assert oct(search.DB.stat().st_mode)[-3:] == "600"
 
@@ -74,6 +78,88 @@ def test_keeps_up_with_the_transcripts():
     assert found("walrus") == [] and found("only this") == ["till"]
     p.unlink()
     assert found("only this") == []
+
+
+def test_history_separates_providers_and_ignores_private_context():
+    sid = "00000000-0000-4000-8000-000000000001"
+    folder = providers.HOME / "sessions/2026/12/28"
+    folder.mkdir(parents=True)
+    log = folder / f"rollout-test-{sid}.jsonl"
+    def event(kind, text):
+        return dumps({"type": "event_msg", "timestamp": "2026-12-28T11:00:00Z",
+                      "payload": {"type": "item_completed", "item": {"type": kind, "content": [{"text": text}]}}}) + "\n"
+    log.write_text(dumps({"type": "session_meta", "payload": {"cwd": "/p/shop", "id": sid}}) + "\n"
+                   + event("UserMessage", "find parcels") + event("Reasoning", "private parcels") + event("AgentMessage", "found parcels"))
+    pi = providers.PI / "--p-shop--"
+    pi.mkdir(parents=True)
+    (pi / f"time_{sid}.jsonl").write_text("\n".join(dumps(entry) for entry in [
+        {"type": "session", "cwd": "/p/shop", "id": sid},
+        {"type": "model_change", "id": "model", "modelId": "test-pi"},
+        {"type": "thinking_level_change", "id": "level", "parentId": "model", "thinkingLevel": "medium"},
+        {"type": "message", "id": "m", "parentId": "level", "timestamp": "2026-12-28T12:00:00Z",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "sorted the parcels"}]}}]) + "\n")
+    providers.OPEN_DB.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(providers.OPEN_DB) as db:
+        db.executescript("""create table session(id, directory, title, time_updated, parent_id);
+            create table message(id, session_id, data, time_created);
+            create table part(id, message_id, data, time_created);
+            insert into session values ('ses_123', '/p/shop', 'Packing', 1, null);
+            insert into message values ('m','ses_123','{"role":"assistant","modelID":"test-open","variant":"high"}', 1);
+            insert into part values ('p','m','{"type":"text","text":"sent parcels"}', 1);""")
+    assert found("parcels") == ["pi-" + sid, "codex-" + sid, "opencode-ses_123"]
+    assert found("codex:parcels") == ["codex-" + sid] and not found("private parcels")
+    assert found("pi:parcels") == ["pi-" + sid] and found("opencode:parcels") == ["opencode-ses_123"]
+    assert search.folder("opencode-ses_123") == "/p/shop"
+    for agent, screen, model, effort in [("pi", "sorted the parcels", "test-pi", "medium"), ("opencode", "sent parcels", "test-open", "high")]:
+        _, [message] = providers.conversation(agent, "", "/p/shop", "Packing", screen, server.read_chat)
+        assert (message["model"], message["effort"]) == (model, effort)
+
+
+def test_same_title_and_reply_need_a_distinct_prompt():
+    with sqlite3.connect(providers.OPEN_DB) as db:
+        db.executescript("""insert into session values ('ses_456', '/p/shop', 'Packing', 2, null);
+            insert into message values ('n','ses_456','{"role":"user"}', 1);
+            insert into part values ('q','n','{"type":"text","text":"check postcode"}', 1);
+            insert into message values ('o','ses_456','{"role":"assistant"}', 2);
+            insert into part values ('r','o','{"type":"text","text":"sent parcels"}', 2);""")
+    def showing(screen):
+        return providers.conversation("opencode", "", "/p/shop", "OC | Packing", screen, server.read_chat)[0]
+    assert not showing("sent parcels")
+    assert showing("┃ check postcode\nsent parcels") == "opencode-ses_456"
+
+
+def test_service_notice_keeps_claudes_last_model():
+    p = server.transcript_path("/p/shop", "notice")
+    p.parent.mkdir(parents=True)
+    def reply(model, text):
+        return dumps({"type": "assistant", "perTurnEffort": "medium", "message": {"model": model, "content": text}}) + "\n"
+    p.write_text(line("user", "Ship", 1) + reply("test-opus", "Packing")
+                 + line("user", [{"type": "tool_result", "content": "x" * 500_000}], 2) + reply("<synthetic>", "Limit reached"))
+    last = server.transcript_tail("/p/shop", "notice")
+    assert (last["text"], last["model"], last["effort"]) == ("Limit reached", "test-opus", "medium")
+    assert last["sent"] == "2026-12-26T10:01:00Z"
+
+
+def test_work_time_arriving_after_the_reply():
+    p = server.transcript_path("/p/shop", "timing")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(line("user", "Ship", 1) + claude("Checking", 2) + claude("Shipped", 3))
+    messages = server.chat_messages("/p/shop", "timing")
+    assert messages[0]["at"] == "2026-12-26T10:01:00Z" and "duration" not in messages[-1]
+    with p.open("a") as f:
+        f.write(dumps({"type": "system", "subtype": "turn_duration", "durationMs": 112500}) + "\n")
+    assert [m.get("duration") for m in server.chat_messages("/p/shop", "timing")] == [None, None, 112500]
+    assert server.transcript_tail("/p/shop", "timing")["duration"] == 112500
+
+
+def test_briefing_includes_only_the_latest_agent_update_in_the_window():
+    write("dispatch", claude("Started packing", 1), claude("Packed the parcel", 2), line("user", "Thanks", 3))
+    search.read(ROOT, server.parse_transcript)
+    from datetime import datetime
+    def reports(minute):
+        start = datetime.fromisoformat(f"2026-12-26T10:0{minute}:00+00:00").timestamp()
+        return [r["text"] for r in search.briefing(start, lambda cwd: "Shop") if r["sid"] == "dispatch"]
+    assert reports(1) == ["Packed the parcel"] and reports(3) == []
 
 
 def test_meaning():

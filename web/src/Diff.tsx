@@ -1,9 +1,9 @@
 // What a session's checkout has changed, read and commented on as in tuicr. gateway/review.py keeps the review.
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import { flushSync } from "react-dom";
-import { post, type Changed, type Failed, type Review, type Talk } from "./api";
+import { labels, post, type Changed, type Failed, type Review, type Talk } from "./api";
 import { ago, md } from "./format";
-import { toast, wide } from "./store";
+import { toast, use, wide } from "./store";
 import { Act, Html, Icon, usePoll } from "./ui";
 
 type Row = { t: string; old?: number; new?: number; text: string; hunk: number; mark?: [number, number] };
@@ -63,6 +63,7 @@ const KEYS = "j k line · ] [ change · } { file · m M comment · g G top, end 
 
 /** `to` is a file to open at, from an edit in the chat. */
 export function Diff({ k, on, pane, to }: { k: string; on: boolean; pane: RefObject<HTMLElement | null>; to: string }) {
+  const thread = use((s) => s.index.get(k)?.t);
   const [d, setD] = useState<Review | null>(null), [bad, setBad] = useState(""), [view, setView] = useState<View | null>(null);
   const [spot, setSpot] = useState<Spot | null>(null), [more, setMore] = useState(false), [box, setBox] = useState<Box | null>(null);
   const [folds, setFolds] = useState<Record<string, boolean>>({}), [list, setList] = useState<"" | "commits" | "files">(""), [several, setSeveral] = useState(false), [help, setHelp] = useState(false);
@@ -149,7 +150,7 @@ export function Diff({ k, on, pane, to }: { k: string; on: boolean; pane: RefObj
     : spot ? onFile(spot.path) : onAll();
   const onAll = () => { stable.box({ at: "all", text: "", save: (text) => stable.here("comment", { text }) }); scroll.current!.scrollTop = 0; };
   const onFile = (path: string) => stable.box({ at: `${path}:-1`, text: "", save: (text) => stable.here("comment", { text, file: path }) });
-  const send = async () => { const n = d!.unsent, r = await stable.here("send", {}); if (!r.error) toast(`Sent ${count(n, "comment")} to Claude.`); };
+  const send = async () => { const n = d!.unsent, r = await stable.here("send", { provider: thread?.provider, session: thread?.session }); if (!r.error) toast(`Sent ${count(n, "comment")} to ${labels[thread?.provider ?? "claude"]}.`); };
   const go = (s: Spot) => { reach.current = true; setSpot(s); };
   useLayoutEffect(() => {
     if (!reach.current || !spot) return;
@@ -193,6 +194,7 @@ export function Diff({ k, on, pane, to }: { k: string; on: boolean; pane: RefObj
   const name = branch ? `Everything since ${d.trunk!.name}` : first < 0 || last < 0 ? "The review you have open" : first === last ? commits[first].name : commits[first].id ? `${last - first + 1} commits` : `${count(last - first, "commit")} + uncommitted`;
   const notes = (n: number) => n > 0 && <span className="dim">{count(n, "comment")}</span>;
   return <div className="diff" onKeyDown={onKey}>
+    {files.length > 0 && !box && <Decisions k={k} d={d} act={stable} />}
     <div className="dbar">
       <button aria-expanded={list === "commits"} aria-label={`Commits: ${name}`} onClick={() => setList(list === "commits" ? "" : "commits")}><span className="path"><b>{name}</b></span><Icon name={list === "commits" ? "down" : "right"} /></button>
       <button aria-expanded={list === "files"} onClick={() => setList(list === "files" ? "" : "files")}>{count(files.length, "file")} <Count f={{ added: plus, removed: minus }} /><Icon name={list === "files" ? "down" : "right"} /></button>
@@ -222,6 +224,50 @@ export function Diff({ k, on, pane, to }: { k: string; on: boolean; pane: RefObj
   </div>;
 }
 const NONE: Talk[] = [];
+
+function Decisions({ k, d, act }: { k: string; d: Review; act: Do }) {
+  const result = d.assessment, head = d.commits[0].sha;
+  const clips = d.to ? [] : d.files.filter((f) => f.status !== "deleted" && /\.(mp4|webm|mov)$/i.test(f.path));
+  const complete = !d.more && !d.files.some((f) => f.cut);
+  async function assess() {
+    if (confirm(`Send the displayed diff to ${d.reviewer} at high effort for a read-only review? This uses Codex quota.`))
+      await act.here("assess", { version: d.version, model: d.reviewer });
+  }
+  async function approve() {
+    if (d.approved || confirm(`Record approval for ${head.slice(0, 10)} on this machine? You still perform the merge separately.`))
+      await act.here("approve", { version: d.version, on: !d.approved });
+  }
+  return <details className="recap">
+    <summary>{d.approved ? "Approved for merge" : "Review options"}{result?.running ? " · Reviewing…" : result?.text ? " · Findings ready" : ""}
+      {clips.length > 0 && ` · ${count(clips.length, "clip")}`}</summary>
+    <div>
+      {d.reviewer && <Act disabled={result?.running || !complete} run={assess}>Review with {d.reviewer} · high effort</Act>}
+      {!d.reviewer && <p className="dim">No high-effort Codex model reported here.</p>}
+      {!complete && <p className="dim">The diff is truncated. Pick a smaller range to review.</p>}
+      {result?.error && <p role="alert">{result.error}</p>}
+      {result?.text && <><p>{result.model} · high effort</p><Html className="md" html={md(result.text)} /></>}
+      {clips.map((f) => <Clip key={d.version + f.path} k={k} base={d.base} file={f.path} />)}
+      {!head || d.to ? <p className="dim">Approval requires a clean checkout at the latest commit.</p>
+        : d.trunk && d.base !== d.trunk.base ? <p className="dim">Select everything since {d.trunk.name} for merge approval.</p>
+        : !d.trunk && d.base !== d.commits[0].parent ? <p className="dim">Select the latest commit for approval.</p>
+        : <div className="opts"><Act run={approve} disabled={!d.approved && (!complete || !!d.unsent || result?.running)}>
+          {d.approved ? "Withdraw approval" : "Approve for merge"} · {head.slice(0, 8)}</Act></div>}
+    </div>
+  </details>;
+}
+
+function Clip({ k, base, file }: { k: string; base: string; file: string }) {
+  const [src, setSrc] = useState("");
+  useEffect(() => () => { if (src) URL.revokeObjectURL(src); }, [src]);
+  async function play() {
+    try {
+      const r = await fetch(`/sessions/${k}/clip?` + new URLSearchParams({ base, file }));
+      if (!r.ok) return toast("Clip unavailable. Check the file and the 64 MB limit.");
+      setSrc(URL.createObjectURL(await r.blob()));
+    } catch { toast("Couldn't load the clip."); }
+  }
+  return <p>{src ? <video playsInline controls src={src} aria-label={file} /> : <Act run={play}>Load clip · {file}</Act>}</p>;
+}
 const heading = (f: Changed): Spot => ({ path: f.path, from: -1, to: -1 });
 const reply = (t: Talk, act: Do) => act.box({ at: t.id, text: "", save: (text) => act.post("reply", { review: t.review, id: t.id, text }) });
 const change = (t: Talk, n: Talk["notes"][0], act: Do) => act.box({ at: n.id, text: n.text, save: (text) => act.post("edit", { review: t.review, id: n.id, text }) });
